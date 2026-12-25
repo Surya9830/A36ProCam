@@ -10,3 +10,8 @@ captures/
 .cxx/
 *.keystore
 *.jks
+__pycache__/
+*.pyc
+.venv/
+a36_studio_error.log
+

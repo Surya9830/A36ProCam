@@ -4,5 +4,3 @@ opencv-python>=4.9.0
 numpy>=1.26.0
 pyvirtualcam>=0.11.0
 sounddevice>=0.4.6
-# Optional: AI person segmentation for background blur / virtual background
-mediapipe>=0.10.14

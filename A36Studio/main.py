@@ -733,7 +733,7 @@ class A36StudioWindow(QMainWindow):
         # Update GUI Preview
         rgb = cv2.cvtColor(processed, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb.shape
-        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format_RGB888)
+        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format_RGB888).copy()
         pix = QPixmap.fromImage(qimg).scaled(
             self.preview.size(), Qt.KeepAspectRatio, Qt.FastTransformation
         )
@@ -758,10 +758,23 @@ class A36StudioWindow(QMainWindow):
 
 
 def main() -> None:
-    app = QApplication(sys.argv)
-    win = A36StudioWindow()
-    win.show()
-    sys.exit(app.exec())
+    import traceback
+    try:
+        app = QApplication(sys.argv)
+        win = A36StudioWindow()
+        win.show()
+        sys.exit(app.exec())
+    except Exception:
+        tb = traceback.format_exc()
+        try:
+            with open("a36_studio_error.log", "w", encoding="utf-8") as f:
+                f.write(tb)
+        except Exception:
+            pass
+        print("\n=== A36 ProCam Studio CRASH ===")
+        print(tb)
+        print("Saved error log to a36_studio_error.log")
+        raise
 
 
 if __name__ == "__main__":
