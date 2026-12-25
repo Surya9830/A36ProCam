@@ -102,7 +102,7 @@ fun CameraScreen(
         return
     }
 
-    val isVideo = state.mode == CameraMode.VIDEO || state.mode == CameraMode.SLOW_QUICK
+    val isVideo = state.mode == CameraMode.VIDEO || state.mode == CameraMode.SLOW_QUICK || state.mode == CameraMode.WEBCAM
     val openGateActive = isVideo && (state.videoConfig.enableOpenGate || state.videoConfig.resolution == VideoResolution.OPEN_GATE_4_3)
     val uwLowNoiseActive = isVideo &&
         state.videoConfig.uwLowNoiseMode &&
@@ -406,7 +406,38 @@ fun CameraScreen(
                 )
             }
 
-            // 3. Sony Fn (Function) Quick 2×6 Menu (toggled from Fn button)
+            // 3. USB Tethering Webcam Control Banner (in USB CAM mode)
+            if (state.mode == CameraMode.WEBCAM) {
+                WebcamControlBanner(
+                    config = state.webcamConfig,
+                    status = state.webcamStatus,
+                    onToggleCodec = {
+                        viewModel.updateWebcamConfig(rebuildEncoder = true) { c ->
+                            c.copy(codec = if (c.codec == WebcamCodec.H264) WebcamCodec.HEVC else WebcamCodec.H264)
+                        }
+                    },
+                    onCycleBitrate = {
+                        val rates = listOf(12, 20, 25, 35, 50, 70)
+                        viewModel.updateWebcamConfig(rebuildEncoder = true) { c ->
+                            val idx = rates.indexOf(c.bitrateMbps).let { if (it < 0) 2 else it }
+                            c.copy(bitrateMbps = rates[(idx + 1) % rates.size])
+                        }
+                    },
+                    onToggleAudio = {
+                        viewModel.updateWebcamConfig(rebuildEncoder = false) { c ->
+                            c.copy(enableAudio = !c.enableAudio)
+                        }
+                    },
+                    onToggleDimSaver = {
+                        viewModel.updateWebcamConfig(rebuildEncoder = false) { c ->
+                            c.copy(screenDimSaver = !c.screenDimSaver)
+                        }
+                    }
+                )
+                Spacer(Modifier.height(3.dp))
+            }
+
+            // 4. Sony Fn (Function) Quick 2×6 Menu (toggled from Fn button)
             if (state.showFnMenu && !state.isRecording) {
                 SonyFnMenu(
                     lens = state.activeLens,
@@ -503,6 +534,39 @@ fun CameraScreen(
                 onTogglePauseVideo = viewModel::togglePauseVideo,
                 onSnapshotVideo = viewModel::onSnapshotWhileRecording
             )
+        }
+
+        // OLED Thermal Dim Saver while streaming over USB (tap anywhere to wake)
+        if (state.mode == CameraMode.WEBCAM && state.webcamConfig.screenDimSaver) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.96f))
+                    .pointerInput(Unit) {
+                        detectTapGestures {
+                            viewModel.updateWebcamConfig(rebuildEncoder = false) { c ->
+                                c.copy(screenDimSaver = false)
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = if (state.webcamStatus.isVideoClientConnected) "● USB LIVE  ·  OLED SAVER" else "USB STANDBY  ·  OLED SAVER",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (state.webcamStatus.isVideoClientConnected) HorizonGreen else SonyOrange
+                    )
+                    Text(
+                        text = "Tap screen to wake viewfinder",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        color = Color(0xFF4B5563)
+                    )
+                }
+            }
         }
     }
 

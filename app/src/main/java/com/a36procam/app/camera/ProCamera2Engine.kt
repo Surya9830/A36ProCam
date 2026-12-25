@@ -134,8 +134,10 @@ class ProCamera2Engine(
         }
     }
 
+    var webcamSurfaceProvider: ((Size, Int) -> Surface?)? = null
+
     private fun isVideoMode(mode: CameraMode): Boolean =
-        mode == CameraMode.VIDEO || mode == CameraMode.SLOW_QUICK
+        mode == CameraMode.VIDEO || mode == CameraMode.SLOW_QUICK || mode == CameraMode.WEBCAM
 
     fun startThreads() {
         if (cameraThread == null) {
@@ -173,6 +175,14 @@ class ProCamera2Engine(
         lastLocation = location
     }
 
+    fun forceRebuildSession() {
+        cameraHandler?.post {
+            if (!isRecording && cameraDevice != null) {
+                recreateSession()
+            }
+        }
+    }
+
     fun configureAndOpen(
         lens: LensProfile,
         mode: CameraMode,
@@ -182,7 +192,7 @@ class ProCamera2Engine(
     ) {
         startThreads()
         val lensChanged = activeLens?.id != lens.id
-        val modeGroupChanged = isVideoMode(activeMode) != isVideoMode(mode)
+        val modeGroupChanged = isVideoMode(activeMode) != isVideoMode(mode) || (activeMode == CameraMode.WEBCAM) != (mode == CameraMode.WEBCAM)
         val formatChanged = currentSettings.captureFormat != settings.captureFormat ||
             currentSettings.useFull50Mp != settings.useFull50Mp ||
             currentSettings.aspectRatio != settings.aspectRatio
@@ -405,6 +415,13 @@ class ProCamera2Engine(
             val fps = resolveVideoFps(lens)
             activeVideoSizeLabel = "${videoSize.width}×${videoSize.height}"
             activeVideoFpsLabel = "${fps}p"
+            var webcamSurface: Surface? = null
+            if (activeMode == CameraMode.WEBCAM) {
+                webcamSurface = webcamSurfaceProvider?.invoke(videoSize, fps)
+                if (webcamSurface != null) {
+                    targets.add(webcamSurface)
+                }
+            }
             if (activeMode != CameraMode.SLOW_QUICK && currentVideoConfig.slowMoProfile == null) {
                 val snapSize = CameraCapabilitiesProbe.chooseBestPhotoSize(
                     lens,
@@ -421,7 +438,14 @@ class ProCamera2Engine(
                 }
                 targets.add(photoImageReader!!.surface)
             }
-            createStandardSession(device, targets, isVideo = true, previewSurface = previewSurface, videoSizeHint = videoSize)
+            createStandardSession(
+                device = device,
+                surfaces = targets,
+                isVideo = true,
+                previewSurface = previewSurface,
+                videoSizeHint = videoSize,
+                recordingSurface = if (activeMode == CameraMode.WEBCAM) webcamSurface else null
+            )
         } else {
             activeVideoSizeLabel = ""
             activeVideoFpsLabel = ""
@@ -596,7 +620,7 @@ class ProCamera2Engine(
 
         try {
             session.setRepeatingRequest(builder.build(), repeatingCallback, cameraHandler)
-            if (startVideoIfReady && !isRecording) {
+            if (startVideoIfReady && !isRecording && activeMode != CameraMode.WEBCAM) {
                 try {
                     mediaRecorder?.start()
                     isRecording = true
@@ -680,8 +704,8 @@ class ProCamera2Engine(
             )
         }
 
-        // Manual ISO / Shutter (Pro M mode when hardware exposes MANUAL_SENSOR)
-        val manualExposure = activeMode == CameraMode.PRO &&
+        // Manual ISO / Shutter (Pro M mode OR USB WEBCAM remote control when hardware exposes MANUAL_SENSOR)
+        val manualExposure = (activeMode == CameraMode.PRO || activeMode == CameraMode.WEBCAM) &&
             lens.supportsManualSensor &&
             (!currentPro.isoAuto || !currentPro.shutterAuto)
 

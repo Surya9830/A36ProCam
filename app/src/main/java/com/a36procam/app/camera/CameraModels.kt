@@ -13,7 +13,8 @@ enum class CameraMode(val label: String, val sonyBadge: String) {
     PORTRAIT("PORTRAIT", "PORT"),
     MACRO("MACRO", "MAC"),
     VIDEO("MOVIE", "MOV"),
-    SLOW_QUICK("S&Q", "S&Q")
+    SLOW_QUICK("S&Q", "S&Q"),
+    WEBCAM("USB CAM", "USB")
 }
 
 enum class CaptureFormat(val label: String, val shortCode: String) {
@@ -310,4 +311,33 @@ data class MediaItem(
     val height: Int,
     val isVideo: Boolean,
     val isRaw: Boolean
+)
+
+enum class WebcamCodec(val label: String, val mime: String) {
+    H264("H.264", "video/avc"),
+    HEVC("H.265", "video/hevc")
+}
+
+data class WebcamConfig(
+    val codec: WebcamCodec = WebcamCodec.H264,
+    val bitrateMbps: Int = 25,
+    val enableAudio: Boolean = true,
+    val screenDimSaver: Boolean = false,
+    val videoPort: Int = 5858,
+    val audioPort: Int = 5859,
+    val controlPort: Int = 5860,
+    val discoveryPort: Int = 5861
+)
+
+data class WebcamStatus(
+    val isServerRunning: Boolean = false,
+    val localIps: List<String> = emptyList(),
+    val primaryIp: String = "",
+    val isVideoClientConnected: Boolean = false,
+    val isAudioClientConnected: Boolean = false,
+    val isControlClientConnected: Boolean = false,
+    val encodedKbps: Int = 0,
+    val framesSent: Long = 0L,
+    val activeStreamLabel: String = "",
+    val lastRemoteCommand: String = ""
 )

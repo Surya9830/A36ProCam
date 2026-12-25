@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.location.Location
 import android.net.Uri
+import android.util.Size
 import androidx.camera.core.CameraSelector
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,6 +19,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 
 enum class ProDialTab(val label: String) {
     SHUTTER("SS"),
@@ -39,6 +42,8 @@ data class CameraUiState(
     val settings: CameraSettings = CameraSettings(),
     val pro: ProManualState = ProManualState(),
     val videoConfig: VideoConfig = VideoConfig(),
+    val webcamConfig: WebcamConfig = WebcamConfig(),
+    val webcamStatus: WebcamStatus = WebcamStatus(),
     val zoomRatio: Float = 1f,
     val telemetry: LiveTelemetry = LiveTelemetry(),
     val overlayBitmap: Bitmap? = null,
@@ -80,6 +85,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var focusRingJob: Job? = null
     private var recordingTickJob: Job? = null
     private var recordingStartMs: Long = 0L
+    private var lastRemoteStatePushMs: Long = 0L
 
     private val levelMonitor = SensorLevelMonitor(application) { roll, pitch, aligned ->
         _uiState.update {
@@ -93,6 +99,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    val webcamServer = WebcamStreamServer(
+        context = application,
+        onRemoteCommand = { cmd -> viewModelScope.launch { handleRemoteCommand(cmd) } },
+        onStatusChanged = { st -> _uiState.update { it.copy(webcamStatus = st) } },
+        onProvideSnapshotJson = { buildRemoteStateJson(includeCapabilities = true) },
+        onRequestKeyframeError = { msg -> showToast(msg) }
+    )
+
     val camera2Engine = ProCamera2Engine(
         context = application,
         onTelemetry = { t ->
@@ -105,6 +119,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 )
             }
+            val now = System.currentTimeMillis()
+            if (_uiState.value.mode == CameraMode.WEBCAM && now - lastRemoteStatePushMs >= 500L) {
+                lastRemoteStatePushMs = now
+                webcamServer.broadcastStateJson(buildRemoteStateJson(includeCapabilities = false))
+            }
         },
         onOverlayBitmap = { bmp -> _uiState.update { it.copy(overlayBitmap = bmp) } },
         onStatusMessage = { msg -> showToast(msg) },
@@ -116,7 +135,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             handleVideoState(recording, paused, startMs, isHdr10)
         },
         onAudioAmplitude = { amp -> _uiState.update { it.copy(audioAmplitude = amp) } }
-    )
+    ).also { engine ->
+        engine.webcamSurfaceProvider = { size: Size, fps: Int ->
+            webcamServer.prepareVideoEncoder(size, fps, _uiState.value.webcamConfig)
+        }
+    }
 
     val extensionEngine = CameraXExtensionEngine(
         context = application,
@@ -128,12 +151,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun stopSensors() = levelMonitor.stop()
 
     fun onPermissionsUpdated(cameraGranted: Boolean, audioGranted: Boolean) {
-        _uiState.update {
-            it.copy(hasCameraPermission = cameraGranted, hasAudioPermission = audioGranted)
-        }
-        if (cameraGranted && !_uiState.value.isInitialized) {
-            initializeCapabilities()
-        }
+        _uiState.update { it.copy(hasCameraPermission = cameraGranted, hasAudioPermission = audioGranted) }
+        if (cameraGranted && !_uiState.value.isInitialized) initializeCapabilities()
     }
 
     fun initializeCapabilities() {
@@ -158,7 +177,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun isVideoMode(mode: CameraMode): Boolean =
-        mode == CameraMode.VIDEO || mode == CameraMode.SLOW_QUICK
+        mode == CameraMode.VIDEO || mode == CameraMode.SLOW_QUICK || mode == CameraMode.WEBCAM
 
     fun shouldUseVendorExtension(mode: CameraMode, lens: LensProfile?, settings: CameraSettings): Boolean {
         if (lens == null) return false
@@ -216,11 +235,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         } else if (!lens.supportsRaw && (
                 _uiState.value.settings.captureFormat == CaptureFormat.RAW ||
                     _uiState.value.settings.captureFormat == CaptureFormat.RAW_PLUS_JPG
-                )
+                ) && _uiState.value.mode != CameraMode.WEBCAM
         ) {
             showToast("${lens.role.shortLabel}: JPG only (Samsung locks RAW on this lens)")
         }
         pushEngineState()
+        if (_uiState.value.mode == CameraMode.WEBCAM) {
+            webcamServer.broadcastStateJson(buildRemoteStateJson(includeCapabilities = false))
+        }
     }
 
     fun flipFrontBack() {
@@ -239,6 +261,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectMode(mode: CameraMode) {
         if (_uiState.value.isRecording) return
+        val prevMode = _uiState.value.mode
         _uiState.update { state ->
             var targetLens = state.activeLens
             if (mode == CameraMode.MACRO) {
@@ -258,7 +281,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 showFnMenu = false
             )
         }
+        if (mode == CameraMode.WEBCAM && prevMode != CameraMode.WEBCAM) {
+            webcamServer.start(_uiState.value.webcamConfig)
+            showToast("USB CAM server started — open A36 Studio on PC")
+        } else if (mode != CameraMode.WEBCAM && prevMode == CameraMode.WEBCAM) {
+            webcamServer.stop()
+        }
         pushEngineState()
+    }
+
+    fun updateWebcamConfig(rebuildEncoder: Boolean = false, transform: (WebcamConfig) -> WebcamConfig) {
+        _uiState.update { state ->
+            val updated = transform(state.webcamConfig)
+            webcamServer.updateConfig(updated)
+            state.copy(webcamConfig = updated)
+        }
+        if (rebuildEncoder && _uiState.value.mode == CameraMode.WEBCAM) {
+            camera2Engine.forceRebuildSession()
+        }
+        webcamServer.broadcastStateJson(buildRemoteStateJson(includeCapabilities = false))
     }
 
     fun updateSettings(transform: (CameraSettings) -> CameraSettings) {
@@ -316,8 +357,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun cycleDispMode() {
         updateSettings { s ->
             val vals = DispOverlayMode.entries
-            val next = vals[(vals.indexOf(s.dispMode) + 1) % vals.size]
-            s.copy(dispMode = next)
+            s.copy(dispMode = vals[(vals.indexOf(s.dispMode) + 1) % vals.size])
         }
         showToast("DISP: ${_uiState.value.settings.dispMode.label}")
     }
@@ -449,6 +489,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (state.isProcessing) return
         _uiState.update { it.copy(showFnMenu = false) }
 
+        if (state.mode == CameraMode.WEBCAM) {
+            webcamServer.requestSyncFrame()
+            showToast("Sync keyframe sent to PC")
+            return
+        }
+
         if (isVideoMode(state.mode)) {
             if (state.isRecording) camera2Engine.stopVideoRecording()
             else camera2Engine.startVideoRecording()
@@ -487,7 +533,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun onSnapshotWhileRecording() {
-        if (_uiState.value.isRecording) {
+        if (_uiState.value.isRecording || _uiState.value.mode == CameraMode.WEBCAM) {
             _uiState.update { it.copy(shutterFlashTick = it.shutterFlashTick + 1) }
             camera2Engine.capturePhoto()
         }
@@ -525,6 +571,195 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun handleRemoteCommand(json: JSONObject) {
+        val cmd = json.optString("cmd", "")
+        when (cmd) {
+            "get_state" -> webcamServer.broadcastStateJson(buildRemoteStateJson(includeCapabilities = true))
+            "set_lens" -> {
+                val id = json.optString("id", "")
+                val roleName = json.optString("role", "")
+                val match = _uiState.value.lenses.firstOrNull {
+                    (roleName.isNotEmpty() && it.role.name == roleName) || (id.isNotEmpty() && it.id == id && !it.isZoomCropVirtual)
+                }
+                match?.let { selectLens(it) }
+            }
+            "set_resolution" -> {
+                val res = runCatching { VideoResolution.valueOf(json.optString("value")) }.getOrNull() ?: return
+                updateVideoConfig {
+                    it.copy(
+                        resolution = res,
+                        enableOpenGate = res == VideoResolution.OPEN_GATE_4_3,
+                        fps = if (res == VideoResolution.UHD_4K) 30 else it.fps
+                    )
+                }
+            }
+            "set_open_gate" -> {
+                val enabled = json.optBoolean("enabled", false)
+                updateVideoConfig {
+                    it.copy(
+                        enableOpenGate = enabled,
+                        resolution = if (enabled) VideoResolution.OPEN_GATE_4_3 else VideoResolution.UHD_4K
+                    )
+                }
+            }
+            "set_fps" -> {
+                val fps = json.optInt("value", 30).coerceIn(24, 60)
+                updateVideoConfig { it.copy(fps = fps) }
+            }
+            "set_bitrate" -> {
+                val mbps = json.optInt("mbps", 25).coerceIn(4, 100)
+                updateWebcamConfig(rebuildEncoder = true) { it.copy(bitrateMbps = mbps) }
+            }
+            "set_codec" -> {
+                val codec = if (json.optString("value").equals("HEVC", true)) WebcamCodec.HEVC else WebcamCodec.H264
+                updateWebcamConfig(rebuildEncoder = true) { it.copy(codec = codec) }
+            }
+            "set_iso" -> {
+                val auto = json.optBoolean("auto", true)
+                val iso = json.optInt("value", _uiState.value.pro.isoValue)
+                updatePro { it.copy(isoAuto = auto, isoValue = iso) }
+            }
+            "set_shutter" -> {
+                val auto = json.optBoolean("auto", true)
+                val ns = json.optLong("ns", _uiState.value.pro.shutterNs)
+                updatePro { it.copy(shutterAuto = auto, shutterNs = ns) }
+            }
+            "set_ev" -> {
+                val step = json.optInt("step", 0)
+                updatePro { it.copy(evStep = step) }
+            }
+            "set_focus_mode" -> {
+                val fm = runCatching { FocusModeSetting.valueOf(json.optString("value")) }.getOrNull() ?: return
+                updatePro { it.copy(focusMode = fm) }
+            }
+            "set_focus_distance" -> {
+                val d = json.optDouble("value", 0.0).toFloat()
+                updatePro { it.copy(focusMode = FocusModeSetting.MF, focusDistance = d) }
+            }
+            "tap_focus" -> {
+                val x = json.optDouble("x", 0.5).toFloat()
+                val y = json.optDouble("y", 0.5).toFloat()
+                onTapToFocus(x, y)
+            }
+            "set_wb" -> {
+                val preset = runCatching { WhiteBalancePreset.valueOf(json.optString("preset")) }.getOrNull() ?: WhiteBalancePreset.AUTO
+                val kelvin = json.optInt("kelvin", 5500).coerceIn(2200, 9500)
+                updatePro { it.copy(wbPreset = preset, wbKelvin = kelvin) }
+            }
+            "set_lock" -> {
+                val locked = json.optBoolean("locked", false)
+                updatePro { it.copy(aeAfLocked = locked) }
+            }
+            "set_nr" -> {
+                val nr = runCatching { NoiseReductionPreset.valueOf(json.optString("value")) }.getOrNull() ?: return
+                updateSettings { it.copy(noiseReduction = nr) }
+            }
+            "set_uw_low_noise" -> {
+                val on = json.optBoolean("enabled", true)
+                updateVideoConfig { it.copy(uwLowNoiseMode = on) }
+            }
+            "set_antibanding" -> {
+                val ab = runCatching { AntiBandingMode.valueOf(json.optString("value")) }.getOrNull() ?: return
+                updateSettings { it.copy(antiBanding = ab) }
+            }
+            "set_look" -> {
+                val look = runCatching { CreativeLook.valueOf(json.optString("value")) }.getOrNull() ?: return
+                updateSettings { it.copy(creativeLook = look) }
+            }
+            "set_flash" -> {
+                val torch = json.optBoolean("torch", false)
+                updateSettings { it.copy(flashMode = if (torch) FlashMode.TORCH else FlashMode.OFF) }
+            }
+            "set_zoom" -> {
+                setZoom(json.optDouble("ratio", 1.0).toFloat())
+            }
+            "set_ois" -> {
+                updateVideoConfig { it.copy(enableOis = json.optBoolean("enabled", true)) }
+            }
+            "set_eis" -> {
+                updateVideoConfig { it.copy(enableEis = json.optBoolean("enabled", true)) }
+            }
+            "set_audio" -> {
+                updateWebcamConfig(rebuildEncoder = false) { it.copy(enableAudio = json.optBoolean("enabled", true)) }
+            }
+            "set_dim" -> {
+                updateWebcamConfig(rebuildEncoder = false) { it.copy(screenDimSaver = json.optBoolean("enabled", false)) }
+            }
+            "request_keyframe" -> webcamServer.requestSyncFrame()
+        }
+        webcamServer.broadcastStateJson(buildRemoteStateJson(includeCapabilities = false))
+    }
+
+    private fun buildRemoteStateJson(includeCapabilities: Boolean): JSONObject {
+        val s = _uiState.value
+        val lens = s.activeLens
+        return JSONObject().apply {
+            put("type", if (includeCapabilities) "hello" else "state")
+            put("model", s.diagnostics?.model ?: "Galaxy A36")
+            put("activeLensId", lens?.id ?: "0")
+            put("activeLensRole", lens?.role?.name ?: "MAIN")
+            put("resolution", s.videoConfig.resolution.name)
+            put("openGate", s.videoConfig.enableOpenGate)
+            put("fps", s.videoConfig.fps)
+            put("codec", s.webcamConfig.codec.name)
+            put("bitrateMbps", s.webcamConfig.bitrateMbps)
+            put("enableAudio", s.webcamConfig.enableAudio)
+            put("dimSaver", s.webcamConfig.screenDimSaver)
+            put("zoom", s.zoomRatio.toDouble())
+            put("isoAuto", s.pro.isoAuto)
+            put("isoValue", s.pro.isoValue)
+            put("liveIso", s.telemetry.iso)
+            put("shutterAuto", s.pro.shutterAuto)
+            put("shutterNs", s.pro.shutterNs)
+            put("liveShutterNs", s.telemetry.exposureTimeNs)
+            put("evStep", s.pro.evStep)
+            put("focusMode", s.pro.focusMode.name)
+            put("focusDistance", s.pro.focusDistance.toDouble())
+            put("wbPreset", s.pro.wbPreset.name)
+            put("wbKelvin", s.pro.wbKelvin)
+            put("aeAfLocked", s.pro.aeAfLocked)
+            put("nr", s.settings.noiseReduction.name)
+            put("uwLowNoise", s.videoConfig.uwLowNoiseMode)
+            put("antiBanding", s.settings.antiBanding.name)
+            put("look", s.settings.creativeLook.name)
+            put("ois", s.videoConfig.enableOis)
+            put("eis", s.videoConfig.enableEis)
+            put("torch", s.settings.flashMode == FlashMode.TORCH)
+            put("streamLabel", s.webcamStatus.activeStreamLabel)
+            put("encodedKbps", s.webcamStatus.encodedKbps)
+            put("isNoiseAlert", s.telemetry.isNoiseAlert)
+            put("isBlurRisk", s.telemetry.isBlurRisk)
+
+            if (includeCapabilities) {
+                val lensArr = JSONArray()
+                s.lenses.forEach { l ->
+                    lensArr.put(JSONObject().apply {
+                        put("id", l.id)
+                        put("role", l.role.name)
+                        put("label", "${l.role.focalBadge} · ${l.role.friendlyName}")
+                        put("aperture", l.aperture.toDouble())
+                        put("minIso", l.isoRange.lower)
+                        put("maxIso", l.isoRange.upper)
+                        put("minExpNs", l.exposureTimeRangeNs.lower)
+                        put("maxExpNs", l.exposureTimeRangeNs.upper)
+                        put("minEv", l.aeCompRange.lower)
+                        put("maxEv", l.aeCompRange.upper)
+                        put("evStep", l.aeCompStep.toDouble())
+                        put("minFocusDist", l.minFocusDistance.toDouble())
+                        put("maxZoom", l.maxDigitalZoom.toDouble())
+                        put("supportsManual", l.supportsManualSensor)
+                        put("supportsOis", l.supportsOis)
+                        put("supportsEis", l.supportsEis)
+                        put("supportsAf", l.supportsAutofocus)
+                        put("supportsFlash", l.supportsFlash)
+                        put("openGateLabel", l.openGateLabel)
+                    })
+                }
+                put("lenses", lensArr)
+            }
+        }
+    }
+
     private fun handleVideoState(recording: Boolean, paused: Boolean, startMs: Long, isHdr10: Boolean) {
         recordingStartMs = startMs
         _uiState.update {
@@ -559,19 +794,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         val lens = state.activeLens ?: return
         if (!state.useVendorExtensionActive) {
-            camera2Engine.configureAndOpen(
-                lens = lens,
-                mode = state.mode,
-                settings = state.settings,
-                pro = state.pro,
-                videoConfig = state.videoConfig
-            )
-            camera2Engine.updateLiveControls(
-                settings = state.settings,
-                pro = state.pro,
-                videoConfig = state.videoConfig,
-                zoomRatio = state.zoomRatio
-            )
+            camera2Engine.configureAndOpen(lens, state.mode, state.settings, state.pro, state.videoConfig)
+            camera2Engine.updateLiveControls(state.settings, state.pro, state.videoConfig, state.zoomRatio)
         }
     }
 
@@ -586,6 +810,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        webcamServer.stop()
         levelMonitor.stop()
         camera2Engine.stopThreads()
         extensionEngine.unbind()

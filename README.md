@@ -1,38 +1,29 @@
-# A36 ProCam α (v2.0.0-alpha)
+# A36 ProCam α (v3.0.0-alpha) — Galaxy A36 Camera + USB Webcam Studio
 
-Sony Alpha / FX3-inspired native Android Pro Camera (`Kotlin` + `Jetpack Compose` + `Camera2` + `CameraX Extensions`) tuned specifically for the **Samsung Galaxy A36 5G** (`SM-A366`, Snapdragon 6 Gen 3, Android 15 / One UI 7+).
+Sony Alpha / FX3-inspired native Android Pro Camera (`Kotlin` + `Jetpack Compose` + `Camera2` + `CameraX Extensions`) **plus** a plug-and-play **Windows 10/11 USB Webcam & Real-Time Post-Processing Studio** (`A36Studio/`).
 
-## What's New in v2.0.0-alpha
-- **Open Gate (`OG 4:3`) Full-Sensor Video Recording**
-  - Dynamically probes every true 4:3 video resolution exposed for `MediaRecorder` on each lens and records full sensor height instead of cropping to 16:9.
-  - Overlay selectable **Open Gate Frame Guides**: `16:9`, `2.39:1` Cinema Anamorphic, or `9:16` Vertical Reels/Shorts.
-- **Ultra Wide Video Noise Fix & Per-Lens Quality Tuning**
-  - Forces **`NOISE_REDUCTION_MODE_HIGH_QUALITY`**, **`HOT_PIXEL_MODE_HIGH_QUALITY`**, **`SHADING_MODE_HIGH_QUALITY`**, and **`COLOR_CORRECTION_MODE_HIGH_QUALITY`** during **video recording and preview** (not just still photos!).
-  - **UW Low-Noise Mode** (ON by default): applies HQ denoise with restrained edge sharpening (`EDGE_MODE_FAST` to prevent crunchy grain halos) and caps Ultra Wide/Macro video at an adaptive **30p** shutter budget so the 8MP GC08A3 gathers more light per frame instead of spiking ISO noise.
-  - **50Hz / 60Hz / Auto Anti-Banding** (`50Hz` default for India AC lighting) to eliminate indoor flicker bands.
-  - HEVC encoding bitrate up to **`120 Mbps`**, plus live **`HIGH ISO NR`** and **`SLOW SHUTTER`** EVF warning chips.
-- **Blur Fix Burst (`BF+`) + Chroma/Luma Denoise**
-  - Captures a fast 4-frame burst, scores every frame with **Laplacian variance sharpness**, discards blurry frames, aligns & stacks the sharpest frames, applies **edge-preserving chroma + mild luma denoise**, and finishes with noise-gated unsharp sharpening.
+## Quick Downloads (v3.0.0-alpha)
+- **Android APK (Samsung Galaxy A36 5G):** [A36ProCam-v3.0.0-alpha-debug.apk](https://github.com/Surya9830/A36ProCam/raw/apk-release/A36ProCam-v3.0.0-alpha-debug.apk) *(installs cleanly right over v2.0.0 / v1.0.0)*
+- **Windows 10/11 Studio App:** [A36Studio-Windows.zip](https://github.com/Surya9830/A36ProCam/raw/apk-release/A36Studio-Windows.zip) *(extract & run `install_windows.bat` → `run_studio.bat`)*
+
+## New in v3.0.0-alpha: Plug-and-Play USB Webcam + Laptop Processing
+- **Zero USB Debugging Required:** Plug your Galaxy A36 into your Windows 10/11 laptop, switch **A36 ProCam α** to **`USB CAM`**, tap **`TETHER`**, and enable **USB tethering**.
+- **Auto-Discovery:** UDP beacon (`:5861`) lets **A36 Studio** detect your phone instantly over USB Tethering.
+- **Clean Hardware Feed:** Direct `MediaCodec` Surface encoder streaming clean **H.264 / H.265** Annex-B (`:5858`) up to **4K@30 / 1080p@60 / Open Gate `4:3`** + **48 kHz PCM Phone Mic** (`:5859`) + **JSON-lines Full Control Server** (`:5860`).
+- **Full Remote Control from Laptop:** Switch lenses (`16mm / 25mm / 50mm / MAC / Selfie`), ISO, Shutter, EV, AF/MF focus, Tap-to-Focus, WB Kelvin, Open Gate `4:3`, NR Fix, UW Clean, Anti-Banding, Creative Looks, OIS/EIS, Torch, Zoom & **OLED Dim Thermal Saver**.
+- **100% Laptop Real-Time Post-Processing:**
+  - **Temporal Motion-Adaptive Denoise** + **Bilateral Chroma NR** (makes Ultra Wide & low-light video look cinema-clean)
+  - **3D `.CUBE` LUT Loader** + **`S-Log → Rec.709`** + Exposure/Contrast/Highlights/Shadows/Saturation/Temp/Tint grading
+  - **Deflicker** + **Noise-Gated Clarity/Sharpening** + **Before/After Split Compare**
+  - **AI Background Blur / Chroma Green / Custom Image** (MediaPipe Selfie Segmentation)
+  - **Pro Mic Routing:** 80 Hz High-Pass Rumble Filter + Noise Gate + Limiter/Gain → **VB-Cable Virtual Mic**
+  - **Virtual Webcam Output:** `pyvirtualcam` → **OBS Virtual Camera** (works in Zoom, Google Meet, Microsoft Teams, Discord, OBS).
+
+See [`A36Studio/README_WINDOWS.md`](A36Studio/README_WINDOWS.md) for full Windows setup instructions.
+
+## Core Phone Features (from v2.0.0)
+- **Open Gate (`OG 4:3`)** full-sensor video recording with `16:9` / `2.39:1` / `9:16` frame guides
+- **Ultra Wide Video Noise Fix** (always-on `HIGH_QUALITY` NR/hot-pixel/shading/color correction + restrained sharpening + adaptive `30p` shutter budget + `50Hz` anti-banding + up to `120 Mbps` HEVC)
+- **Blur Fix Burst (`BF+`)** (Laplacian sharpness ranking, blurry-frame rejection, aligned stack, chroma/luma denoise & unsharp deblur)
 - **Sony Creative Looks** (`ST`, `PT`, `NT`, `VV`, `FL`, `BW`, `LOG`)
-  - Hardware `TonemapCurve` (when supported) + software grading for computational HDR+/Night/BlurFix shots.
-- **Authentic Sony Alpha / FX3 UI**
-  - Top EVF status strip (`[M] / [OG 4:3] / [NR++] / [BF+] / [HLG] / [STBY | ● REC] / DISP / MENU`).
-  - Bottom single-line **LCD Exposure Strip** (`SS | F1.8 | ISO | EV | WB | AF | LOOK | AE-L`) with expandable **ticked ruler control wheel & Sony Orange center needle**.
-  - Iconic **2×6 `Fn` Quick Menu**, color-coded **left-rail tabbed `MENU`**, `DISP` modes (`FULL` / `INFO` / `CLEAN`), **CH1/CH2 dual audio meters**, **`S&Q` Slow-Mo mode**, focal-length prime lens badges (`16mm / 25mm / 50mm / MAC`), and physical **`PLAY | Fn | Shutter | C1 (Probe) | FLIP`** deck.
-
-## Samsung Galaxy A36 5G Hardware Mapping
-| Lens | Sensor / Specs | Notes |
-| --- | --- | --- |
-| **16mm (0.6x)** | GalaxyCore GC08A3, 8MP, f/2.2 (`ID 2 / 58`) | UW Low-Noise video tuned (JPG/HEIC/Open Gate/Video; Samsung locks RAW) |
-| **25mm (1x)** | Sony IMX882, 50MP, f/1.8, PDAF, OIS (`ID 0 / 23 / 56`) | Full 50MP or 12.5MP, **RAW DNG**, OIS, Open Gate 4:3, HLG10 |
-| **50mm (2x)** | Virtual 2x crop backed by IMX882 | Quick portrait/street framing pill |
-| **MAC** | GalaxyCore GC05A3, 5MP, f/2.4 (`ID 60`) | Close-up lens with Focus Peaking & RAW DNG support |
-| **SELFIE** | GalaxyCore GC12A2, 12MP, f/2.2 (`ID 1 / 3`) | 4K@30 / 1080p@30, 10-bit HLG10 video, mirror toggle |
-
-## Download & Install
-- **Direct APK:** [A36ProCam-v2.0.0-alpha-debug.apk](https://github.com/Surya9830/A36ProCam/raw/apk-release/A36ProCam-v2.0.0-alpha-debug.apk)
-- **USB Debug Install:**
-  ```bash
-  adb install -r app/build/outputs/apk/debug/app-debug.apk
-  ```
-- Installs cleanly **over v1.0.0** (`versionCode 2`).
+- **Authentic Sony Alpha / FX3 UI** (top EVF strip, bottom `SS | F1.8 | ISO | EV | WB | AF | LOOK | AE-L` LCD bar with ticked ruler dial, 2×6 `Fn` quick menu, color-coded tabbed `MENU`, `DISP` modes, `S&Q`, CH1/CH2 audio bars, `PLAY / Fn / Shutter / C1 / FLIP` deck).

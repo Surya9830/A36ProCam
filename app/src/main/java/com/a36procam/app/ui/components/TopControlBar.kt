@@ -41,7 +41,7 @@ fun TopControlBar(
     onOpenMenu: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isVid = mode == CameraMode.VIDEO || mode == CameraMode.SLOW_QUICK
+    val isVid = mode == CameraMode.VIDEO || mode == CameraMode.SLOW_QUICK || mode == CameraMode.WEBCAM
     val openGateActive = isVid && (videoConfig.enableOpenGate || videoConfig.resolution == VideoResolution.OPEN_GATE_4_3)
 
     Row(
