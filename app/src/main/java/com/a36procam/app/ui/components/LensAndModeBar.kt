@@ -32,12 +32,13 @@ import androidx.compose.ui.unit.sp
 import com.a36procam.app.camera.CameraMode
 import com.a36procam.app.camera.LensProfile
 import com.a36procam.app.camera.LensRole
-import com.a36procam.app.ui.theme.CinemaGold
-import com.a36procam.app.ui.theme.RecRed
-import com.a36procam.app.ui.theme.SurfaceGlass
+import com.a36procam.app.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+/**
+ * Focal-length lens pills styled like Sony G-Master prime indicators (16mm / 25mm / 50mm / MAC).
+ */
 @Composable
 fun LensSelectorBar(
     lenses: List<LensProfile>,
@@ -58,10 +59,10 @@ fun LensSelectorBar(
 
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(22.dp))
-            .background(SurfaceGlass)
-            .border(0.6.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(22.dp))
-            .padding(horizontal = 4.dp, vertical = 4.dp),
+            .clip(RoundedCornerShape(4.dp))
+            .background(Color.Black.copy(alpha = 0.72f))
+            .border(0.7.dp, BorderHairline, RoundedCornerShape(4.dp))
+            .padding(2.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -70,25 +71,24 @@ fun LensSelectorBar(
                 activeLens.isZoomCropVirtual == lens.isZoomCropVirtual
             val label = when {
                 selected && lens.role == LensRole.MAIN && zoomRatio > 1.05f ->
-                    String.format("%.1fx", zoomRatio)
+                    "${(lens.equivalent35mm * zoomRatio).toInt()}mm"
                 selected && lens.role == LensRole.TELE_CROP && zoomRatio > 2.05f ->
-                    String.format("%.1fx", zoomRatio)
-                lens.role == LensRole.MACRO -> "MACRO"
-                else -> lens.role.shortLabel
+                    "${(lens.equivalent35mm * zoomRatio).toInt()}mm"
+                else -> lens.role.focalBadge
             }
             Box(
                 modifier = Modifier
-                    .height(30.dp)
-                    .clip(RoundedCornerShape(15.dp))
-                    .background(if (selected) CinemaGold else Color.Transparent)
+                    .height(26.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(if (selected) SonyOrange else Color.Transparent)
                     .clickable { onSelectLens(lens) }
-                    .padding(horizontal = if (lens.role == LensRole.MACRO) 9.dp else 11.dp),
+                    .padding(horizontal = 9.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = label,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     color = if (selected) Color.Black else Color.White
                 )
@@ -97,6 +97,9 @@ fun LensSelectorBar(
     }
 }
 
+/**
+ * Sony Alpha Mode Dial strip: iAUTO | M | HDR+ | NIGHT | PORTRAIT | MACRO | MOVIE | S&Q
+ */
 @Composable
 fun ModeCarouselBar(
     activeMode: CameraMode,
@@ -107,9 +110,10 @@ fun ModeCarouselBar(
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .background(Color(0xFF060709))
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally),
+            .padding(horizontal = 16.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         CameraMode.entries.forEach { mode ->
@@ -117,100 +121,96 @@ fun ModeCarouselBar(
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
                     .clickable(enabled = !isRecording) { onSelectMode(mode) }
                     .padding(horizontal = 4.dp, vertical = 2.dp)
             ) {
                 Text(
                     text = mode.label,
-                    fontSize = 12.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    letterSpacing = 1.sp,
-                    color = if (selected) CinemaGold else Color(0xFF94A3B8)
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
+                    letterSpacing = 0.8.sp,
+                    color = if (selected) SonyOrange else Color(0xFF7B8392)
                 )
-                Spacer(Modifier.height(3.dp))
+                Spacer(Modifier.height(2.dp))
                 Box(
                     modifier = Modifier
-                        .size(width = if (selected) 16.dp else 0.dp, height = 2.dp)
-                        .clip(RoundedCornerShape(1.dp))
-                        .background(CinemaGold)
+                        .size(width = if (selected) 18.dp else 0.dp, height = 2.dp)
+                        .background(SonyOrange)
                 )
             }
         }
     }
 }
 
+/**
+ * Authentic Sony physical control deck: PLAY | Fn | Shutter | C1 (Probe) | FLIP
+ */
 @Composable
 fun ShutterDock(
     mode: CameraMode,
     isRecording: Boolean,
     isRecordingPaused: Boolean,
     isProcessing: Boolean,
+    fnOpen: Boolean,
     latestThumbUri: String?,
     onOpenGallery: () -> Unit,
+    onToggleFn: () -> Unit,
     onShutterClick: () -> Unit,
+    onOpenProbe: () -> Unit,
     onFlipCamera: () -> Unit,
     onTogglePauseVideo: () -> Unit,
     onSnapshotVideo: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isVideo = mode == CameraMode.VIDEO || mode == CameraMode.SLOW_QUICK
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 28.dp, vertical = 14.dp),
+            .background(Color(0xFF060709))
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left slot: Gallery thumbnail OR Pause button during video recording
+        // Slot 1: PLAY (Gallery) or Pause
         if (isRecording) {
-            Box(
-                modifier = Modifier
-                    .size(52.dp)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.14f))
-                    .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape)
-                    .clickable(onClick = onTogglePauseVideo),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = if (isRecordingPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                    contentDescription = "Pause/Resume",
-                    tint = Color.White,
-                    modifier = Modifier.size(26.dp)
-                )
-            }
-        } else {
-            GalleryThumbButton(
-                uriString = latestThumbUri,
-                onClick = onOpenGallery
+            DeckButton(
+                icon = if (isRecordingPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                label = if (isRecordingPaused) "RES" else "PAUS",
+                onClick = onTogglePauseVideo
             )
+        } else {
+            GalleryThumbButton(uriString = latestThumbUri, onClick = onOpenGallery)
         }
 
-        // Center slot: Shutter / Video Record Button
-        val isVideo = mode == CameraMode.VIDEO
+        // Slot 2: Sony Fn button
+        DeckTextButton(
+            text = "Fn",
+            sub = "QUICK",
+            active = fnOpen,
+            onClick = onToggleFn
+        )
+
+        // Slot 3: Machined Sony Shutter / Movie Record Button
         val innerColor by animateColorAsState(
             targetValue = when {
                 isProcessing -> Color(0xFF475569)
                 isVideo -> RecRed
-                mode == CameraMode.PRO -> CinemaGold
-                else -> Color.White
+                mode == CameraMode.PRO -> SonyOrange
+                else -> Color(0xFFE5E7EB)
             },
             label = "shutterInnerColor"
         )
-        val innerSize by animateDpAsState(
-            targetValue = if (isRecording) 30.dp else 62.dp,
-            label = "shutterInnerSize"
-        )
-        val innerCorner by animateDpAsState(
-            targetValue = if (isRecording) 8.dp else 31.dp,
-            label = "shutterInnerCorner"
-        )
+        val outerRingColor = if (isVideo) RecRed else if (mode == CameraMode.PRO) SonyOrange else Color(0xFF9CA3AF)
+        val innerSize by animateDpAsState(targetValue = if (isRecording) 26.dp else 54.dp, label = "sSize")
+        val innerCorner by animateDpAsState(targetValue = if (isRecording) 6.dp else 27.dp, label = "sCorner")
 
         Box(
             modifier = Modifier
-                .size(78.dp)
+                .size(70.dp)
                 .clip(CircleShape)
-                .border(3.dp, Color.White, CircleShape)
+                .background(Color(0xFF1A1D24))
+                .border(2.5.dp, outerRingColor, CircleShape)
                 .clickable(enabled = !isProcessing, onClick = onShutterClick),
             contentAlignment = Alignment.Center
         ) {
@@ -222,94 +222,124 @@ fun ShutterDock(
             )
         }
 
-        // Right slot: Flip Front/Back OR Snapshot during video recording
+        // Slot 4: C1 (Camera2 Sensor Probe) or Snapshot while recording
         if (isRecording) {
-            Box(
-                modifier = Modifier
-                    .size(52.dp)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.14f))
-                    .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape)
-                    .clickable(onClick = onSnapshotVideo),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.PhotoCamera,
-                    contentDescription = "Snapshot",
-                    tint = Color.White,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
+            DeckButton(
+                icon = Icons.Rounded.PhotoCamera,
+                label = "SNAP",
+                onClick = onSnapshotVideo
+            )
         } else {
-            Box(
-                modifier = Modifier
-                    .size(52.dp)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.12f))
-                    .border(0.8.dp, Color.White.copy(alpha = 0.25f), CircleShape)
-                    .clickable(onClick = onFlipCamera),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Cameraswitch,
-                    contentDescription = "Flip Camera",
-                    tint = Color.White,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
+            DeckTextButton(
+                text = "C1",
+                sub = "PROBE",
+                active = false,
+                onClick = onOpenProbe
+            )
         }
+
+        // Slot 5: Flip Front/Back
+        DeckButton(
+            icon = Icons.Rounded.Cameraswitch,
+            label = "FLIP",
+            onClick = onFlipCamera
+        )
     }
 }
 
 @Composable
-private fun GalleryThumbButton(
-    uriString: String?,
+private fun DeckButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
     onClick: () -> Unit
 ) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .size(width = 44.dp, height = 46.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color(0xFF14171D))
+            .border(0.7.dp, Color(0xFF2D313A), RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick),
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(icon, null, tint = Color.White, modifier = Modifier.size(18.dp))
+        Text(label, fontFamily = FontFamily.Monospace, fontSize = 7.sp, color = TextSecondary)
+    }
+}
+
+@Composable
+private fun DeckTextButton(
+    text: String,
+    sub: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .size(width = 44.dp, height = 46.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (active) SonyOrange else Color(0xFF14171D))
+            .border(0.8.dp, if (active) SonyOrange else Color(0xFF3A404D), RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Text(
+            text = text,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.ExtraBold,
+            color = if (active) Color.Black else Color.White
+        )
+        Text(
+            text = sub,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 6.5.sp,
+            color = if (active) Color.Black else TextSecondary
+        )
+    }
+}
+
+@Composable
+private fun GalleryThumbButton(uriString: String?, onClick: () -> Unit) {
     val context = LocalContext.current
     var thumb by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
 
     LaunchedEffect(uriString) {
-        thumb = if (uriString == null) {
-            null
-        } else {
-            withContext(Dispatchers.IO) {
-                try {
-                    val uri = Uri.parse(uriString)
-                    val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        BitmapFactory.decodeStream(stream, null, opts)
-                    }
-                } catch (_: Exception) {
-                    null
+        thumb = if (uriString == null) null else withContext(Dispatchers.IO) {
+            try {
+                val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
+                context.contentResolver.openInputStream(Uri.parse(uriString))?.use { s ->
+                    BitmapFactory.decodeStream(s, null, opts)
                 }
+            } catch (_: Exception) {
+                null
             }
         }
     }
 
     Box(
         modifier = Modifier
-            .size(52.dp)
-            .clip(CircleShape)
-            .background(Color(0xFF1E222A))
-            .border(1.5.dp, Color.White.copy(alpha = 0.45f), CircleShape)
+            .size(width = 44.dp, height = 46.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color(0xFF14171D))
+            .border(0.9.dp, Color(0xFF3E4452), RoundedCornerShape(6.dp))
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         if (thumb != null) {
             Image(
                 bitmap = thumb!!.asImageBitmap(),
-                contentDescription = "Gallery",
+                contentDescription = "Play Gallery",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
         } else {
-            Icon(
-                imageVector = Icons.Rounded.PhotoLibrary,
-                contentDescription = "Gallery",
-                tint = Color(0xFF94A3B8),
-                modifier = Modifier.size(22.dp)
-            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(Icons.Rounded.PlayArrow, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                Text("PLAY", fontFamily = FontFamily.Monospace, fontSize = 6.5.sp, color = TextSecondary)
+            }
         }
     }
 }

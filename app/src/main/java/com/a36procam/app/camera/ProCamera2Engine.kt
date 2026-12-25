@@ -6,7 +6,6 @@ import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
-import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.*
 import android.hardware.camera2.params.DynamicRangeProfiles
@@ -14,7 +13,6 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.location.Location
-import android.media.CamcorderProfile
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaActionSound
@@ -35,13 +33,19 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * High-capability Camera2 engine engineered specifically around the Samsung Galaxy A36 5G
- * (Sony IMX882 50MP OIS RAW10, GalaxyCore GC08A3 8MP UW, GC05A3 5MP Macro RAW10, GC12A2 12MP Front,
- * 4K@30 / 1080p@60 / 10-bit HLG HDR Video, OIS + gyro-EIS, RAW+JPG DNG, and Multi-Frame HDR/Night).
+ * High-capability Camera2 engine tuned specifically for Samsung Galaxy A36 5G:
+ * - Full-sensor 4:3 Open Gate video recording + crop frame guides
+ * - Always-on HIGH_QUALITY noise reduction, hot-pixel, shading & color correction on VIDEO too
+ *   (fixes GalaxyCore GC08A3 8MP Ultra Wide video grain dramatically!)
+ * - Dedicated UW Low-Noise shutter/FPS budgeting + 50Hz/60Hz anti-banding flicker elimination
+ * - Blur Fix multi-frame sharpness-ranked burst + chroma/luma denoise
+ * - Sony Creative Looks via hardware TonemapCurve (where supported) & software grading
+ * - 50MP full-res, RAW+JPG DNG, HDR+ exposure fusion, Night stacker, S&Q slow-mo, 10-bit HLG10
  */
 class ProCamera2Engine(
     private val context: Context,
@@ -50,7 +54,7 @@ class ProCamera2Engine(
     private val onStatusMessage: (String) -> Unit,
     private val onProcessingState: (Boolean, String) -> Unit,
     private val onMediaSaved: (Uri, Boolean) -> Unit,
-    private val onVideoRecordingChanged: (Boolean, Boolean, Long, Boolean) -> Unit, // recording, paused, startMs, isHdr10
+    private val onVideoRecordingChanged: (Boolean, Boolean, Long, Boolean) -> Unit,
     private val onAudioAmplitude: (Float) -> Unit
 ) {
 
@@ -87,37 +91,33 @@ class ProCamera2Engine(
     private var lastLocation: Location? = null
     private var activePhotoSize: Size = Size(4080, 3060)
     private var activePreviewSize: Size = Size(1440, 1080)
+    private var activeVideoSizeLabel: String = ""
+    private var activeVideoFpsLabel: String = ""
 
     private val sessionExecutor = Executors.newSingleThreadExecutor()
     private val actionSound = MediaActionSound()
     private val isBusyOpening = AtomicBoolean(false)
 
-    // RAW + JPG pairing buffer
-    @Volatile
-    private var pendingRawResult: TotalCaptureResult? = null
-    @Volatile
-    private var pendingRawImage: Image? = null
+    @Volatile private var pendingRawResult: TotalCaptureResult? = null
+    @Volatile private var pendingRawImage: Image? = null
 
-    // Multi-frame burst capture state
-    @Volatile
-    private var isBurstCollecting = false
+    // Multi-frame burst state (HDR+, Night, or Blur Fix Burst)
+    @Volatile private var isBurstCollecting = false
     private var burstTargetCount = 0
-    private var burstModeTag: CameraMode = CameraMode.HDR
+    private var burstKind: String = "HDR" // "HDR", "NIGHT", "BLURFIX"
     private val burstFrames = mutableListOf<ByteArray>()
     private var lastCaptureIso = 0
     private var lastCaptureExpNs = 0L
 
-    // Telemetry throttling
     private var lastTelemetryMs = 0L
     private var lastAnalysisMs = 0L
-    private var isAnalyzing = AtomicBoolean(false)
+    private val isAnalyzing = AtomicBoolean(false)
     private var latestLumaHist = FloatArray(48)
     private var latestRHist = FloatArray(48)
     private var latestGHist = FloatArray(48)
     private var latestBHist = FloatArray(48)
     private var latestOverPct = 0f
 
-    // Audio meter polling
     private val audioPollRunnable = object : Runnable {
         override fun run() {
             if (isRecording && !isRecordingPaused) {
@@ -127,12 +127,15 @@ class ProCamera2Engine(
                     0f
                 }
                 onAudioAmplitude(amp)
-                cameraHandler?.postDelayed(this, 85L)
+                cameraHandler?.postDelayed(this, 80L)
             } else {
                 onAudioAmplitude(0f)
             }
         }
     }
+
+    private fun isVideoMode(mode: CameraMode): Boolean =
+        mode == CameraMode.VIDEO || mode == CameraMode.SLOW_QUICK
 
     fun startThreads() {
         if (cameraThread == null) {
@@ -179,13 +182,14 @@ class ProCamera2Engine(
     ) {
         startThreads()
         val lensChanged = activeLens?.id != lens.id
-        val modeGroupChanged = (activeMode == CameraMode.VIDEO) != (mode == CameraMode.VIDEO)
+        val modeGroupChanged = isVideoMode(activeMode) != isVideoMode(mode)
         val formatChanged = currentSettings.captureFormat != settings.captureFormat ||
             currentSettings.useFull50Mp != settings.useFull50Mp ||
             currentSettings.aspectRatio != settings.aspectRatio
-        val videoChanged = activeMode == CameraMode.VIDEO && (
+        val videoChanged = isVideoMode(mode) && (
             currentVideoConfig.resolution != videoConfig.resolution ||
                 currentVideoConfig.fps != videoConfig.fps ||
+                currentVideoConfig.enableOpenGate != videoConfig.enableOpenGate ||
                 currentVideoConfig.enableHdr10Hlg != videoConfig.enableHdr10Hlg ||
                 currentVideoConfig.slowMoProfile != videoConfig.slowMoProfile
             )
@@ -204,7 +208,6 @@ class ProCamera2Engine(
 
         cameraHandler?.post {
             if (isRecording) {
-                // While actively recording video, only allow live request updates (AE/AF/WB/Zoom/Torch)
                 applyRequestParameters()
                 return@post
             }
@@ -228,9 +231,10 @@ class ProCamera2Engine(
             currentSettings.captureFormat != settings.captureFormat ||
                 currentSettings.useFull50Mp != settings.useFull50Mp ||
                 currentSettings.aspectRatio != settings.aspectRatio ||
-                (activeMode == CameraMode.VIDEO && (
+                (isVideoMode(activeMode) && (
                     currentVideoConfig.resolution != videoConfig.resolution ||
                         currentVideoConfig.fps != videoConfig.fps ||
+                        currentVideoConfig.enableOpenGate != videoConfig.enableOpenGate ||
                         currentVideoConfig.enableHdr10Hlg != videoConfig.enableHdr10Hlg ||
                         currentVideoConfig.slowMoProfile != videoConfig.slowMoProfile
                     ))
@@ -319,35 +323,47 @@ class ProCamera2Engine(
     }
 
     private fun closeSessionOnly() {
-        try {
-            captureSession?.stopRepeating()
-        } catch (_: Exception) {
-        }
-        try {
-            captureSession?.close()
-        } catch (_: Exception) {
-        }
+        try { captureSession?.stopRepeating() } catch (_: Exception) {}
+        try { captureSession?.close() } catch (_: Exception) {}
         captureSession = null
         closeReaders()
     }
 
     private fun closeReaders() {
-        try {
-            photoImageReader?.close()
-        } catch (_: Exception) {
-        }
+        try { photoImageReader?.close() } catch (_: Exception) {}
         photoImageReader = null
-        try {
-            rawImageReader?.close()
-        } catch (_: Exception) {
-        }
+        try { rawImageReader?.close() } catch (_: Exception) {}
         rawImageReader = null
-        try {
-            pendingRawImage?.close()
-        } catch (_: Exception) {
-        }
+        try { pendingRawImage?.close() } catch (_: Exception) {}
         pendingRawImage = null
         pendingRawResult = null
+    }
+
+    private fun resolveVideoSize(lens: LensProfile): Size {
+        if (activeMode == CameraMode.SLOW_QUICK) {
+            val hs = currentVideoConfig.slowMoProfile ?: lens.highSpeedProfiles.firstOrNull()
+            if (hs != null) return Size(hs.width, hs.height)
+        }
+        return CameraCapabilitiesProbe.chooseBestVideoSize(
+            lens = lens,
+            target = currentVideoConfig.resolution,
+            openGate = currentVideoConfig.enableOpenGate || currentVideoConfig.resolution == VideoResolution.OPEN_GATE_4_3
+        )
+    }
+
+    private fun resolveVideoFps(lens: LensProfile): Int {
+        if (activeMode == CameraMode.SLOW_QUICK) {
+            val hs = currentVideoConfig.slowMoProfile ?: lens.highSpeedProfiles.firstOrNull()
+            if (hs != null) return hs.maxFps
+        }
+        // Smart Ultra Wide Low-Noise FPS protection: 60fps halves shutter time & doubles noise on tiny 8MP GC08A3!
+        if (currentVideoConfig.uwLowNoiseMode &&
+            (lens.role == LensRole.ULTRAWIDE || lens.role == LensRole.MACRO) &&
+            currentVideoConfig.fps > 30
+        ) {
+            return 30
+        }
+        return currentVideoConfig.fps
     }
 
     private fun recreateSession() {
@@ -360,32 +376,41 @@ class ProCamera2Engine(
         closeSessionOnly()
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
-        val targetRatio = if (activeMode == CameraMode.VIDEO) {
-            16f / 9f
-        } else if (currentSettings.aspectRatio == AspectRatioOption.FULL) {
-            val viewRatio = if (view.height > 0 && view.width > 0) {
-                view.height.toFloat() / view.width.toFloat()
-            } else 16f / 9f
-            viewRatio.coerceIn(1.3f, 2.2f)
-        } else {
-            currentSettings.aspectRatio.ratio
+        val isVid = isVideoMode(activeMode)
+        val openGateActive = isVid && (currentVideoConfig.enableOpenGate || currentVideoConfig.resolution == VideoResolution.OPEN_GATE_4_3)
+
+        val targetRatio = when {
+            openGateActive -> 4f / 3f
+            isVid -> 16f / 9f
+            currentSettings.aspectRatio == AspectRatioOption.FULL -> {
+                val viewRatio = if (view.height > 0 && view.width > 0) {
+                    view.height.toFloat() / view.width.toFloat()
+                } else 16f / 9f
+                viewRatio.coerceIn(1.3f, 2.2f)
+            }
+            else -> currentSettings.aspectRatio.ratio
         }
 
         val previewSizes = map.getOutputSizes(SurfaceTexture::class.java)?.toList()
             ?: listOf(Size(1440, 1080))
         activePreviewSize = CameraCapabilitiesProbe.chooseBestPreviewSize(previewSizes, targetRatio)
         surfaceTexture.setDefaultBufferSize(activePreviewSize.width, activePreviewSize.height)
-        configureTextureTransform(view, activePreviewSize)
+        configureTextureTransform(view, activePreviewSize, useFit = openGateActive)
 
         val previewSurface = Surface(surfaceTexture)
         val targets = mutableListOf(previewSurface)
 
-        if (activeMode == CameraMode.VIDEO) {
-            val videoSize = currentVideoConfig.slowMoProfile?.let { Size(it.width, it.height) }
-                ?: CameraCapabilitiesProbe.chooseBestVideoSize(lens, currentVideoConfig.resolution)
-            // Keep a snapshot JPEG reader for taking photos while recording normal video
-            if (currentVideoConfig.slowMoProfile == null) {
-                val snapSize = CameraCapabilitiesProbe.chooseBestPhotoSize(lens, AspectRatioOption.RATIO_16_9, false)
+        if (isVid) {
+            val videoSize = resolveVideoSize(lens)
+            val fps = resolveVideoFps(lens)
+            activeVideoSizeLabel = "${videoSize.width}×${videoSize.height}"
+            activeVideoFpsLabel = "${fps}p"
+            if (activeMode != CameraMode.SLOW_QUICK && currentVideoConfig.slowMoProfile == null) {
+                val snapSize = CameraCapabilitiesProbe.chooseBestPhotoSize(
+                    lens,
+                    if (openGateActive) AspectRatioOption.RATIO_4_3 else AspectRatioOption.RATIO_16_9,
+                    false
+                )
                 photoImageReader = ImageReader.newInstance(
                     snapSize.width, snapSize.height, ImageFormat.JPEG, 2
                 ).apply {
@@ -398,7 +423,8 @@ class ProCamera2Engine(
             }
             createStandardSession(device, targets, isVideo = true, previewSurface = previewSurface, videoSizeHint = videoSize)
         } else {
-            // Photo / Pro / HDR / Night / Macro session
+            activeVideoSizeLabel = ""
+            activeVideoFpsLabel = ""
             val useRaw = (currentSettings.captureFormat == CaptureFormat.RAW ||
                 currentSettings.captureFormat == CaptureFormat.RAW_PLUS_JPG)
             val effectiveRaw = useRaw && lens.supportsRaw && activeMode != CameraMode.HDR && activeMode != CameraMode.NIGHT
@@ -422,7 +448,9 @@ class ProCamera2Engine(
             } else {
                 ImageFormat.JPEG
             }
-            val maxImages = if (activeMode == CameraMode.HDR || activeMode == CameraMode.NIGHT) 7 else 4
+            val maxImages = if (activeMode == CameraMode.HDR || activeMode == CameraMode.NIGHT ||
+                currentSettings.blurFix == BlurFixMode.PRO_BURST
+            ) 7 else 4
             photoImageReader = ImageReader.newInstance(
                 activePhotoSize.width,
                 activePhotoSize.height,
@@ -488,13 +516,12 @@ class ProCamera2Engine(
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
-                // Retry once without HLG10 if a Samsung lens rejected 10-bit dynamic range combo
                 if (isVideo && isCurrentVideoHdr10 && recordingSurface != null) {
                     isCurrentVideoHdr10 = false
-                    onStatusMessage("10-bit HDR rejected on this lens — falling back to 8-bit")
+                    onStatusMessage("HLG10 rejected on this lens — falling back to 8-bit HEVC")
                     createStandardSession(device, surfaces, true, previewSurface, videoSizeHint, recordingSurface)
                 } else {
-                    onStatusMessage("Camera session failed on lens ${activeLens?.id}")
+                    onStatusMessage("Session failed on lens ${activeLens?.id} — try 16:9 or 30fps")
                 }
             }
         }
@@ -505,6 +532,7 @@ class ProCamera2Engine(
                 currentVideoConfig.enableHdr10Hlg &&
                 activeLens?.supportsHlg10 == true &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                activeMode != CameraMode.SLOW_QUICK &&
                 currentVideoConfig.slowMoProfile == null
 
             isCurrentVideoHdr10 = useHlg10
@@ -540,9 +568,9 @@ class ProCamera2Engine(
 
         applyCommonControls(builder, lens, isStillCapture = false)
 
-        if (activeMode == CameraMode.VIDEO) {
-            val targetFps = currentVideoConfig.slowMoProfile?.maxFps ?: currentVideoConfig.fps
-            val chosenRange = selectBestFpsRange(lens.fpsRanges, targetFps)
+        if (isVideoMode(activeMode)) {
+            val targetFps = resolveVideoFps(lens)
+            val chosenRange = selectBestFpsRange(lens.fpsRanges, targetFps, isUwNoisy = lens.role == LensRole.ULTRAWIDE && currentVideoConfig.uwLowNoiseMode)
             if (chosenRange != null) {
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenRange)
             }
@@ -591,19 +619,59 @@ class ProCamera2Engine(
         lens: LensProfile,
         isStillCapture: Boolean
     ) {
-        // Max quality ISP flags
+        val isUwOrMacro = lens.role == LensRole.ULTRAWIDE || lens.role == LensRole.MACRO
+        val isVid = isVideoMode(activeMode)
+        val nr = currentSettings.noiseReduction
+
+        // INSANE QUALITY ISP FLAGS: now applied to BOTH VIDEO/PREVIEW AND STILL CAPTURE!
+        // This is the single biggest fix for Ultra Wide GC08A3 video noise.
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        if (isStillCapture) {
-            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
-            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_HIGH_QUALITY)
+        builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
+        builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_HIGH_QUALITY)
+
+        val nrMode = when {
+            nr == NoiseReductionPreset.MIN -> CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL
+            nr == NoiseReductionPreset.STD -> if (isStillCapture) CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY else CameraMetadata.NOISE_REDUCTION_MODE_FAST
+            else -> CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY // HIGH & ULTRA force HW HQ denoise even in video!
+        }
+        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
+
+        // Restrain edge sharpening in ULTRA NR / noisy UW video so grain isn't amplified into crunchy halos!
+        val edgeMode = when {
+            isVid && isUwOrMacro && (nr == NoiseReductionPreset.ULTRA || currentVideoConfig.uwLowNoiseMode) ->
+                CameraMetadata.EDGE_MODE_FAST
+            nr == NoiseReductionPreset.MIN -> CameraMetadata.EDGE_MODE_FAST
+            else -> CameraMetadata.EDGE_MODE_HIGH_QUALITY
+        }
+        builder.set(CaptureRequest.EDGE_MODE, edgeMode)
+
+        // Anti-banding (default 50Hz for India AC lights — eliminates horizontal flicker bands!)
+        val abMode = when (currentSettings.antiBanding) {
+            AntiBandingMode.HZ_50 -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ
+            AntiBandingMode.HZ_60 -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_60HZ
+            AntiBandingMode.AUTO -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO
+            AntiBandingMode.OFF -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_OFF
+        }
+        builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, abMode)
+
+        // Sony Creative Look via hardware Effect Mode / TonemapCurve when supported
+        if (currentSettings.creativeLook == CreativeLook.BW) {
+            builder.set(CaptureRequest.CONTROL_EFFECT_MODE, CameraMetadata.CONTROL_EFFECT_MODE_MONO)
             builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
-            builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
-            builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+        } else {
+            builder.set(CaptureRequest.CONTROL_EFFECT_MODE, CameraMetadata.CONTROL_EFFECT_MODE_OFF)
+            val curve = ColorUtils.tonemapCurveForLook(currentSettings.creativeLook)
+            if (curve != null && lens.supportsContrastCurve && !isCurrentVideoHdr10) {
+                builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+                builder.set(CaptureRequest.TONEMAP_CURVE, curve)
+            } else {
+                builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
+            }
         }
 
-        // Optical Image Stabilization (Sony IMX882 main sensor)
-        val wantOis = if (activeMode == CameraMode.VIDEO) currentVideoConfig.enableOis else currentSettings.enableOisPhoto
+        // Optical Image Stabilization (Main 50MP IMX882)
+        val wantOis = if (isVid) currentVideoConfig.enableOis else currentSettings.enableOisPhoto
         if (lens.supportsOis) {
             builder.set(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
@@ -612,7 +680,7 @@ class ProCamera2Engine(
             )
         }
 
-        // Manual ISO / Shutter (Pro mode when hardware exposes MANUAL_SENSOR)
+        // Manual ISO / Shutter (Pro M mode when hardware exposes MANUAL_SENSOR)
         val manualExposure = activeMode == CameraMode.PRO &&
             lens.supportsManualSensor &&
             (!currentPro.isoAuto || !currentPro.shutterAuto)
@@ -625,7 +693,7 @@ class ProCamera2Engine(
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
             builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
         } else {
-            val aeMode = if (lens.supportsFlash && activeMode != CameraMode.VIDEO) {
+            val aeMode = if (lens.supportsFlash && !isVid) {
                 when (currentSettings.flashMode) {
                     FlashMode.AUTO -> CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH
                     FlashMode.ON -> CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
@@ -654,30 +722,25 @@ class ProCamera2Engine(
             } else {
                 builder.set(
                     CaptureRequest.CONTROL_AF_MODE,
-                    if (activeMode == CameraMode.VIDEO) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                    if (isVid) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                     else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                 )
             }
         }
 
-        // White Balance (Auto / Presets / Manual Kelvin via RGGB vector)
-        if (activeMode == CameraMode.PRO && currentPro.wbPreset != WhiteBalancePreset.AUTO) {
+        // White Balance (Auto / Presets / Manual Kelvin)
+        if ((activeMode == CameraMode.PRO || isVid) && currentPro.wbPreset != WhiteBalancePreset.AUTO) {
             val kelvin = if (currentPro.wbKelvin > 0) currentPro.wbKelvin else currentPro.wbPreset.kelvin
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
-            builder.set(
-                CaptureRequest.COLOR_CORRECTION_MODE,
-                CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX
-            )
+            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
             builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, ColorUtils.kelvinToRggb(kelvin))
         } else {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
         }
 
-        // AE/AWB Lock
         builder.set(CaptureRequest.CONTROL_AE_LOCK, currentPro.aeAfLocked)
         builder.set(CaptureRequest.CONTROL_AWB_LOCK, currentPro.aeAfLocked)
 
-        // Zoom (API 30+ CONTROL_ZOOM_RATIO or legacy SCALER_CROP_REGION)
         val clampedZoom = currentZoom.coerceIn(1f, lens.maxDigitalZoom)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZoom)
@@ -688,10 +751,7 @@ class ProCamera2Engine(
                 val cropH = (sensorRect.height() / clampedZoom).toInt()
                 val left = (sensorRect.width() - cropW) / 2
                 val top = (sensorRect.height() - cropH) / 2
-                builder.set(
-                    CaptureRequest.SCALER_CROP_REGION,
-                    Rect(left, top, left + cropW, top + cropH)
-                )
+                builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropW, top + cropH))
             }
         }
     }
@@ -710,6 +770,11 @@ class ProCamera2Engine(
             lastCaptureIso = iso
             lastCaptureExpNs = exp
 
+            val lens = activeLens
+            val noiseThreshold = if (lens?.role == LensRole.ULTRAWIDE || lens?.role == LensRole.MACRO) 600 else 1600
+            val isNoiseAlert = iso >= noiseThreshold
+            val isBlurRisk = !isVideoMode(activeMode) && exp > 16_666_667L // slower than 1/60s
+
             val now = System.currentTimeMillis()
             if (now - lastTelemetryMs >= 110L) {
                 lastTelemetryMs = now
@@ -724,14 +789,17 @@ class ProCamera2Engine(
                         rHistogram = latestRHist,
                         gHistogram = latestGHist,
                         bHistogram = latestBHist,
-                        overexposedPercent = latestOverPct
+                        overexposedPercent = latestOverPct,
+                        activeVideoSizeLabel = activeVideoSizeLabel,
+                        activeVideoFpsLabel = activeVideoFpsLabel,
+                        isNoiseAlert = isNoiseAlert,
+                        isBlurRisk = isBlurRisk
                     )
                 )
             }
 
-            // Throttled live viewfinder analysis (Histogram / Focus Peaking / Zebra)
             val needOverlay = currentSettings.showFocusPeaking || currentSettings.showZebra
-            val needAny = currentSettings.showHistogram || needOverlay
+            val needAny = (currentSettings.showHistogram && currentSettings.dispMode != DispOverlayMode.CLEAN) || needOverlay
             val intervalMs = if (needOverlay) 120L else 220L
             if (needAny && now - lastAnalysisMs >= intervalMs && !isAnalyzing.getAndSet(true)) {
                 lastAnalysisMs = now
@@ -786,7 +854,6 @@ class ProCamera2Engine(
 
         cameraHandler?.post {
             try {
-                // Convert portrait screen normalized coords to sensor coords (90° default sensor mount)
                 val sx = (normY.coerceIn(0f, 1f) * sensorRect.width()).toInt()
                 val sy = ((1f - normX.coerceIn(0f, 1f)) * sensorRect.height()).toInt()
                 val halfBox = (minOf(sensorRect.width(), sensorRect.height()) * 0.08f).toInt()
@@ -819,24 +886,33 @@ class ProCamera2Engine(
             val lens = activeLens ?: return@post
 
             if (currentSettings.enableShutterSound) {
-                try {
-                    actionSound.play(MediaActionSound.SHUTTER_CLICK)
-                } catch (_: Exception) {
-                }
+                try { actionSound.play(MediaActionSound.SHUTTER_CLICK) } catch (_: Exception) {}
             }
 
             if (activeMode == CameraMode.HDR || activeMode == CameraMode.NIGHT) {
-                captureMultiFrameBurst(device, session, lens, activeMode)
+                captureMultiFrameBurst(device, session, lens, if (activeMode == CameraMode.HDR) "HDR" else "NIGHT")
                 return@post
             }
 
-            // If actively recording video, take a non-blocking snapshot
+            // Blur Fix Burst (BF+) or Ultra NR on JPG Photo mode for insane clarity & zero shake!
+            val wantsRaw = (currentSettings.captureFormat == CaptureFormat.RAW ||
+                currentSettings.captureFormat == CaptureFormat.RAW_PLUS_JPG) &&
+                lens.supportsRaw && rawImageReader != null
+            if (!isRecording && !wantsRaw && activeMode == CameraMode.PHOTO &&
+                currentSettings.captureFormat == CaptureFormat.JPG &&
+                !currentSettings.useFull50Mp &&
+                currentSettings.blurFix == BlurFixMode.PRO_BURST
+            ) {
+                captureMultiFrameBurst(device, session, lens, "BLURFIX")
+                return@post
+            }
+
             if (isRecording && photoImageReader != null) {
                 try {
                     val snap = device.createCaptureRequest(CameraDevice.TEMPLATE_VIDEO_SNAPSHOT)
                     snap.addTarget(photoImageReader!!.surface)
                     applyCommonControls(snap, lens, isStillCapture = true)
-                    snap.set(CaptureRequest.JPEG_QUALITY, 98.toByte())
+                    snap.set(CaptureRequest.JPEG_QUALITY, 99.toByte())
                     snap.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(lens))
                     session.capture(snap.build(), null, cameraHandler)
                     onStatusMessage("Snapshot saved")
@@ -847,10 +923,6 @@ class ProCamera2Engine(
             }
 
             val wantsJpgOrHeic = currentSettings.captureFormat != CaptureFormat.RAW || !lens.supportsRaw
-            val wantsRaw = (currentSettings.captureFormat == CaptureFormat.RAW ||
-                currentSettings.captureFormat == CaptureFormat.RAW_PLUS_JPG) &&
-                lens.supportsRaw && rawImageReader != null
-
             try {
                 val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
                 if (wantsJpgOrHeic && photoImageReader != null) {
@@ -894,32 +966,33 @@ class ProCamera2Engine(
         device: CameraDevice,
         session: CameraCaptureSession,
         lens: LensProfile,
-        mode: CameraMode
+        kind: String
     ) {
         val reader = photoImageReader ?: return
         if (isBurstCollecting) return
 
-        val count = if (mode == CameraMode.HDR) {
-            currentSettings.multiFrameHdrCount.coerceIn(3, 5)
-        } else {
-            currentSettings.multiFrameNightCount.coerceIn(3, 7)
+        val count = when (kind) {
+            "HDR" -> currentSettings.multiFrameHdrCount.coerceIn(3, 5)
+            "NIGHT" -> currentSettings.multiFrameNightCount.coerceIn(3, 7)
+            else -> 4 // Blur Fix + NR sharp-frame burst
         }
 
         isBurstCollecting = true
-        burstModeTag = mode
+        burstKind = kind
         burstTargetCount = count
         synchronized(burstFrames) { burstFrames.clear() }
-        onProcessingState(true, if (mode == CameraMode.HDR) "Capturing $count HDR brackets…" else "Hold steady: $count Night frames…")
+        val statusMsg = when (kind) {
+            "HDR" -> "Capturing $count HDR brackets…"
+            "NIGHT" -> "Hold steady: $count Night frames…"
+            else -> "Blur Fix: capturing $count frames…"
+        }
+        onProcessingState(true, statusMsg)
 
-        val evOffsets: List<Int> = if (mode == CameraMode.HDR) {
+        val evOffsets: List<Int> = if (kind == "HDR") {
             val step = lens.aeCompStep.toFloat().coerceAtLeast(0.16f)
             val twoEv = (2f / step).roundToInt().coerceAtLeast(2)
             val oneEv = (1f / step).roundToInt().coerceAtLeast(1)
-            val rawOffsets = if (count >= 5) {
-                listOf(-twoEv, -oneEv, 0, oneEv, oneEv)
-            } else {
-                listOf(-twoEv, 0, oneEv)
-            }
+            val rawOffsets = if (count >= 5) listOf(-twoEv, -oneEv, 0, oneEv, oneEv) else listOf(-twoEv, 0, oneEv)
             rawOffsets.map { it.coerceIn(lens.aeCompRange.lower, lens.aeCompRange.upper) }
         } else {
             List(count) { 0 }
@@ -932,7 +1005,7 @@ class ProCamera2Engine(
                     applyCommonControls(this, lens, isStillCapture = true)
                     set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                     set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev)
-                    set(CaptureRequest.JPEG_QUALITY, 98.toByte())
+                    set(CaptureRequest.JPEG_QUALITY, 99.toByte())
                     set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(lens))
                 }.build()
             }
@@ -969,39 +1042,39 @@ class ProCamera2Engine(
         }
 
         if (readyFrames != null) {
-            val mode = burstModeTag
+            val kind = burstKind
             val lens = activeLens
+            val nr = currentSettings.noiseReduction
+            val look = currentSettings.creativeLook
             scope.launch {
-                val merged = if (mode == CameraMode.HDR) {
-                    MultiFrameProcessor.fuseHdr(readyFrames) { msg -> onProcessingState(true, msg) }
-                } else {
-                    MultiFrameProcessor.stackNight(readyFrames) { msg -> onProcessingState(true, msg) }
+                val merged = when (kind) {
+                    "HDR" -> MultiFrameProcessor.fuseHdr(readyFrames, nr, look) { msg -> onProcessingState(true, msg) }
+                    "NIGHT" -> MultiFrameProcessor.stackNight(readyFrames, nr, look) { msg -> onProcessingState(true, msg) }
+                    else -> MultiFrameProcessor.processBlurFixBurst(readyFrames, nr, look) { msg -> onProcessingState(true, msg) }
                 }
                 if (merged != null) {
+                    val prefix = when (kind) {
+                        "HDR" -> "A36_HDR"
+                        "NIGHT" -> "A36_NIGHT"
+                        else -> "A36_BF"
+                    }
                     val uri = MediaRepository.saveBitmapJpeg(
                         context = context,
                         bitmap = merged,
                         quality = currentSettings.jpegQuality,
-                        prefix = if (mode == CameraMode.HDR) "A36_HDR" else "A36_NIGHT",
+                        prefix = prefix,
                         iso = lastCaptureIso,
                         exposureTimeNs = lastCaptureExpNs,
                         aperture = lens?.aperture,
                         focalLengthMm = lens?.focalLengthMm,
                         location = if (currentSettings.enableGeotag) lastLocation else null,
-                        softwareTag = if (mode == CameraMode.HDR) {
-                            "A36 ProCam HDR+ (${readyFrames.size}-frame fusion)"
-                        } else {
-                            "A36 ProCam Night (${readyFrames.size}-frame stack)"
-                        }
+                        softwareTag = "A36 ProCam $kind (${readyFrames.size}f · ${nr.shortCode} · ${look.code})"
                     )
                     merged.recycle()
                     onProcessingState(false, "")
                     if (uri != null) {
                         onMediaSaved(uri, false)
-                        onStatusMessage(
-                            if (mode == CameraMode.HDR) "HDR+ ${readyFrames.size}-frame merged!"
-                            else "Night ${readyFrames.size}-frame denoised!"
-                        )
+                        onStatusMessage("$kind ${readyFrames.size}f saved (${nr.shortCode} · ${look.code})")
                     }
                 } else {
                     onProcessingState(false, "")
@@ -1034,11 +1107,9 @@ class ProCamera2Engine(
                 mimeType = mime,
                 prefix = prefix,
                 location = if (currentSettings.enableGeotag) lastLocation else null,
-                extraTag = "A36 ProCam (${activeLens?.role?.shortLabel ?: "1x"} Q${currentSettings.jpegQuality})"
+                extraTag = "A36 ProCam (${activeLens?.role?.shortLabel ?: "1x"} Q${currentSettings.jpegQuality} ${currentSettings.noiseReduction.shortCode} ${currentSettings.creativeLook.code})"
             )
-            if (uri != null) {
-                onMediaSaved(uri, false)
-            }
+            if (uri != null) onMediaSaved(uri, false)
         }
     }
 
@@ -1063,9 +1134,7 @@ class ProCamera2Engine(
                     mimeType = "image/x-adobe-dng",
                     prefix = "A36_RAW"
                 ) { out ->
-                    DngCreator(chars, result).use { creator ->
-                        creator.writeImage(out, rawImg)
-                    }
+                    DngCreator(chars, result).use { creator -> creator.writeImage(out, rawImg) }
                 }
                 if (uri != null) {
                     onMediaSaved(uri, false)
@@ -1087,18 +1156,25 @@ class ProCamera2Engine(
             val view = textureView ?: return@post
             val st = view.surfaceTexture ?: return@post
 
-            val videoSize = currentVideoConfig.slowMoProfile?.let { Size(it.width, it.height) }
-                ?: CameraCapabilitiesProbe.chooseBestVideoSize(lens, currentVideoConfig.resolution)
-            val targetFps = currentVideoConfig.slowMoProfile?.maxFps ?: currentVideoConfig.fps
+            val openGateActive = currentVideoConfig.enableOpenGate || currentVideoConfig.resolution == VideoResolution.OPEN_GATE_4_3
+            val videoSize = resolveVideoSize(lens)
+            val targetFps = resolveVideoFps(lens)
+            val isSlowMo = activeMode == CameraMode.SLOW_QUICK || currentVideoConfig.slowMoProfile != null
             val wantHlg10 = currentVideoConfig.enableHdr10Hlg &&
                 lens.supportsHlg10 &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                currentVideoConfig.slowMoProfile == null
+                !isSlowMo
 
-            val uri = MediaRepository.createPendingVideoUri(
-                context,
-                prefix = if (currentVideoConfig.slowMoProfile != null) "A36_SLOWMO" else if (wantHlg10) "A36_HDR10" else "A36_VID"
-            )
+            activeVideoSizeLabel = "${videoSize.width}×${videoSize.height}"
+            activeVideoFpsLabel = "${targetFps}p"
+
+            val prefix = when {
+                isSlowMo -> "A36_SQ"
+                openGateActive -> "A36_OPENGATE"
+                wantHlg10 -> "A36_HLG10"
+                else -> "A36_MOV"
+            }
+            val uri = MediaRepository.createPendingVideoUri(context, prefix = prefix)
             if (uri == null) {
                 onStatusMessage("Failed to allocate video file")
                 return@post
@@ -1116,26 +1192,20 @@ class ProCamera2Engine(
                 val pfd = context.contentResolver.openFileDescriptor(uri, "rw")
                     ?: throw IllegalStateException("Cannot open video file descriptor")
 
-                val useAudio = currentVideoConfig.recordAudio && currentVideoConfig.slowMoProfile == null
-                if (useAudio) {
-                    mr.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
-                }
+                val useAudio = currentVideoConfig.recordAudio && !isSlowMo
+                if (useAudio) mr.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
                 mr.setVideoSource(MediaRecorder.VideoSource.SURFACE)
                 mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 mr.setOutputFile(pfd.fileDescriptor)
                 mr.setVideoEncodingBitRate(currentVideoConfig.bitrateMbps * 1_000_000)
                 mr.setVideoFrameRate(targetFps)
                 mr.setVideoSize(videoSize.width, videoSize.height)
-                if (wantHlg10) {
-                    mr.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        mr.setVideoEncodingProfileLevel(
-                            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
-                            MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
-                        )
-                    }
-                } else {
-                    mr.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
+                mr.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
+                if (wantHlg10 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    mr.setVideoEncodingProfileLevel(
+                        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
+                        MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
+                    )
                 }
                 if (useAudio) {
                     mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -1155,8 +1225,12 @@ class ProCamera2Engine(
                 val recorderSurface = mr.surface
 
                 val surfaces = mutableListOf(previewSurface, recorderSurface)
-                if (currentVideoConfig.slowMoProfile == null) {
-                    val snapSize = CameraCapabilitiesProbe.chooseBestPhotoSize(lens, AspectRatioOption.RATIO_16_9, false)
+                if (!isSlowMo) {
+                    val snapSize = CameraCapabilitiesProbe.chooseBestPhotoSize(
+                        lens,
+                        if (openGateActive) AspectRatioOption.RATIO_4_3 else AspectRatioOption.RATIO_16_9,
+                        false
+                    )
                     photoImageReader = ImageReader.newInstance(snapSize.width, snapSize.height, ImageFormat.JPEG, 2).apply {
                         setOnImageAvailableListener({ r ->
                             val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
@@ -1166,8 +1240,14 @@ class ProCamera2Engine(
                     surfaces.add(photoImageReader!!.surface)
                 }
 
-                if (currentVideoConfig.slowMoProfile != null) {
-                    createHighSpeedSession(device, lens, previewSurface, recorderSurface, currentVideoConfig.slowMoProfile!!)
+                if (isSlowMo) {
+                    val hs = currentVideoConfig.slowMoProfile ?: lens.highSpeedProfiles.firstOrNull()
+                    if (hs != null) {
+                        createHighSpeedSession(device, lens, previewSurface, recorderSurface, hs)
+                    } else {
+                        onStatusMessage("S&Q High-Speed unsupported on this lens — recording normal 60p")
+                        createStandardSession(device, surfaces, true, previewSurface, videoSize, recorderSurface)
+                    }
                 } else {
                     createStandardSession(device, surfaces, true, previewSurface, videoSize, recorderSurface)
                 }
@@ -1211,14 +1291,14 @@ class ProCamera2Engine(
                             videoRecordStartMs = System.currentTimeMillis()
                             onVideoRecordingChanged(true, false, videoRecordStartMs, false)
                         } catch (e: Exception) {
-                            onStatusMessage("Slow-mo start failed: ${e.localizedMessage}")
+                            onStatusMessage("S&Q start failed: ${e.localizedMessage}")
                             releaseMediaRecorder()
                             recreateSession()
                         }
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        onStatusMessage("Slow-mo ${hs.label} unsupported on this lens")
+                        onStatusMessage("S&Q ${hs.label} unsupported on this lens")
                         releaseMediaRecorder()
                         recreateSession()
                     }
@@ -1258,13 +1338,8 @@ class ProCamera2Engine(
             onAudioAmplitude(0f)
             onVideoRecordingChanged(false, false, 0L, false)
 
-            try {
-                captureSession?.stopRepeating()
-            } catch (_: Exception) {
-            }
-            try {
-                mediaRecorder?.stop()
-            } catch (e: Exception) {
+            try { captureSession?.stopRepeating() } catch (_: Exception) {}
+            try { mediaRecorder?.stop() } catch (e: Exception) {
                 onStatusMessage("Video stop warning: ${e.localizedMessage}")
             }
             releaseMediaRecorder()
@@ -1274,30 +1349,29 @@ class ProCamera2Engine(
             if (uri != null) {
                 MediaRepository.finalizeVideoUri(context, uri)
                 onMediaSaved(uri, true)
-                onStatusMessage("Video saved to DCIM/A36ProCam")
+                onStatusMessage("Saved $activeVideoSizeLabel @$activeVideoFpsLabel")
             }
             recreateSession()
         }
     }
 
     private fun releaseMediaRecorder() {
-        try {
-            mediaRecorder?.reset()
-        } catch (_: Exception) {
-        }
-        try {
-            mediaRecorder?.release()
-        } catch (_: Exception) {
-        }
+        try { mediaRecorder?.reset() } catch (_: Exception) {}
+        try { mediaRecorder?.release() } catch (_: Exception) {}
         mediaRecorder = null
     }
 
-    private fun selectBestFpsRange(ranges: List<Range<Int>>, targetFps: Int): Range<Int>? {
+    private fun selectBestFpsRange(ranges: List<Range<Int>>, targetFps: Int, isUwNoisy: Boolean): Range<Int>? {
+        if (isUwNoisy && targetFps <= 30) {
+            // Allow lower-bound drop (e.g. 15–30 or 20–30) so Ultra Wide can expose longer in dim light instead of spiking ISO noise!
+            val adaptive = ranges.filter { it.upper == targetFps && it.lower < targetFps }.maxByOrNull { it.lower }
+            if (adaptive != null) return adaptive
+        }
         val exact = ranges.firstOrNull { it.lower == targetFps && it.upper == targetFps }
         if (exact != null) return exact
         val cap = ranges.filter { it.upper == targetFps }.maxByOrNull { it.lower }
         if (cap != null) return cap
-        return ranges.minByOrNull { kotlin.math.abs(it.upper - targetFps) }
+        return ranges.minByOrNull { abs(it.upper - targetFps) }
     }
 
     private fun computeJpegOrientation(lens: LensProfile): Int {
@@ -1309,17 +1383,16 @@ class ProCamera2Engine(
         }
     }
 
-    private fun configureTextureTransform(view: TextureView, previewSize: Size) {
+    private fun configureTextureTransform(view: TextureView, previewSize: Size, useFit: Boolean = false) {
         val vw = view.width.toFloat()
         val vh = view.height.toFloat()
         if (vw <= 0f || vh <= 0f) return
 
-        // Camera2 preview buffer is rotated 90° relative to portrait display
         val bufW = previewSize.height.toFloat()
         val bufH = previewSize.width.toFloat()
         val scaleX = bufW / vw
         val scaleY = bufH / vh
-        val scale = max(scaleX, scaleY)
+        val scale = if (useFit) kotlin.math.min(scaleX, scaleY) else max(scaleX, scaleY)
 
         val matrix = Matrix()
         val cx = vw / 2f
@@ -1328,10 +1401,7 @@ class ProCamera2Engine(
         val sy = scaleY / scale
         matrix.setScale(sx, sy, cx, cy)
         view.post {
-            try {
-                view.setTransform(matrix)
-            } catch (_: Exception) {
-            }
+            try { view.setTransform(matrix) } catch (_: Exception) {}
         }
     }
 }

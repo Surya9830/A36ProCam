@@ -19,6 +19,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+enum class ProDialTab(val label: String) {
+    SHUTTER("SS"),
+    ISO("ISO"),
+    EV("EV"),
+    FOCUS("MF"),
+    WB("WB"),
+    LOOK("LOOK")
+}
+
 data class CameraUiState(
     val isInitialized: Boolean = false,
     val hasCameraPermission: Boolean = false,
@@ -51,16 +60,9 @@ data class CameraUiState(
     val showSettingsSheet: Boolean = false,
     val showDiagnosticsSheet: Boolean = false,
     val showGallerySheet: Boolean = false,
-    val activeProDial: ProDialTab = ProDialTab.ISO
+    val showFnMenu: Boolean = false,
+    val activeProDial: ProDialTab? = null
 )
-
-enum class ProDialTab(val label: String) {
-    ISO("ISO"),
-    SHUTTER("SS"),
-    EV("EV"),
-    FOCUS("MF"),
-    WB("WB")
-}
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -104,9 +106,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
         },
-        onOverlayBitmap = { bmp ->
-            _uiState.update { it.copy(overlayBitmap = bmp) }
-        },
+        onOverlayBitmap = { bmp -> _uiState.update { it.copy(overlayBitmap = bmp) } },
         onStatusMessage = { msg -> showToast(msg) },
         onProcessingState = { busy, msg ->
             _uiState.update { it.copy(isProcessing = busy, processingMessage = msg) }
@@ -115,9 +115,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         onVideoRecordingChanged = { recording, paused, startMs, isHdr10 ->
             handleVideoState(recording, paused, startMs, isHdr10)
         },
-        onAudioAmplitude = { amp ->
-            _uiState.update { it.copy(audioAmplitude = amp) }
-        }
+        onAudioAmplitude = { amp -> _uiState.update { it.copy(audioAmplitude = amp) } }
     )
 
     val extensionEngine = CameraXExtensionEngine(
@@ -126,13 +124,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         onMediaSaved = { uri, _ -> onSavedMedia(uri) }
     )
 
-    fun startSensors() {
-        levelMonitor.start()
-    }
-
-    fun stopSensors() {
-        levelMonitor.stop()
-    }
+    fun startSensors() = levelMonitor.start()
+    fun stopSensors() = levelMonitor.stop()
 
     fun onPermissionsUpdated(cameraGranted: Boolean, audioGranted: Boolean) {
         _uiState.update {
@@ -151,9 +144,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 ?: diag.lenses.firstOrNull()
 
             _uiState.update { state ->
-                val defaultIso = primaryBack?.isoRange?.let { r ->
-                    100.coerceIn(r.lower, r.upper)
-                } ?: 100
+                val defaultIso = primaryBack?.isoRange?.let { r -> 100.coerceIn(r.lower, r.upper) } ?: 100
                 state.copy(
                     isInitialized = true,
                     diagnostics = diag,
@@ -166,15 +157,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun isVideoMode(mode: CameraMode): Boolean =
+        mode == CameraMode.VIDEO || mode == CameraMode.SLOW_QUICK
+
     fun shouldUseVendorExtension(mode: CameraMode, lens: LensProfile?, settings: CameraSettings): Boolean {
         if (lens == null) return false
         if (lens.isZoomCropVirtual || lens.role == LensRole.MACRO || lens.role == LensRole.AUX) return false
         return when (mode) {
             CameraMode.PORTRAIT -> lens.availableExtensions.contains(VendorExtensionType.BOKEH) ||
                 lens.availableExtensions.contains(VendorExtensionType.FACE_RETOUCH)
-            CameraMode.HDR -> settings.preferVendorExtensions && lens.availableExtensions.contains(VendorExtensionType.HDR) &&
+            CameraMode.HDR -> settings.preferVendorExtensions &&
+                lens.availableExtensions.contains(VendorExtensionType.HDR) &&
                 settings.captureFormat == CaptureFormat.JPG
-            CameraMode.NIGHT -> settings.preferVendorExtensions && lens.availableExtensions.contains(VendorExtensionType.NIGHT) &&
+            CameraMode.NIGHT -> settings.preferVendorExtensions &&
+                lens.availableExtensions.contains(VendorExtensionType.NIGHT) &&
                 settings.captureFormat == CaptureFormat.JPG
             else -> false
         }
@@ -215,19 +211,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
         }
-        if (lens.role == LensRole.ULTRAWIDE && !_uiState.value.activeLens?.supportsRaw.let { it == true }) {
-            if (_uiState.value.settings.captureFormat == CaptureFormat.RAW ||
-                _uiState.value.settings.captureFormat == CaptureFormat.RAW_PLUS_JPG
-            ) {
-                showToast("0.6x Ultra Wide: JPG only (RAW locked by Samsung)")
-            }
-        }
-        if (!lens.isBackFacing && (
+        if (isVideoMode(_uiState.value.mode) && lens.role == LensRole.ULTRAWIDE && _uiState.value.videoConfig.uwLowNoiseMode) {
+            showToast("UW Low-Noise active (HQ NR + 30p shutter budget)")
+        } else if (!lens.supportsRaw && (
                 _uiState.value.settings.captureFormat == CaptureFormat.RAW ||
                     _uiState.value.settings.captureFormat == CaptureFormat.RAW_PLUS_JPG
                 )
         ) {
-            showToast("Front camera: JPG only (RAW locked by Samsung)")
+            showToast("${lens.role.shortLabel}: JPG only (Samsung locks RAW on this lens)")
         }
         pushEngineState()
     }
@@ -257,11 +248,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             val useExt = shouldUseVendorExtension(mode, targetLens, state.settings)
+            val defaultDial = if (mode == CameraMode.PRO) ProDialTab.SHUTTER else null
             state.copy(
                 mode = mode,
                 activeLens = targetLens,
                 useVendorExtensionActive = useExt,
-                zoomRatio = targetLens?.virtualZoomRatio ?: 1f
+                zoomRatio = targetLens?.virtualZoomRatio ?: 1f,
+                activeProDial = defaultDial,
+                showFnMenu = false
             )
         }
         pushEngineState()
@@ -278,9 +272,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updatePro(transform: (ProManualState) -> ProManualState) {
-        _uiState.update { state ->
-            state.copy(pro = transform(state.pro))
-        }
+        _uiState.update { state -> state.copy(pro = transform(state.pro)) }
         pushEngineState()
     }
 
@@ -304,12 +296,98 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setActiveProDial(tab: ProDialTab) {
-        _uiState.update { it.copy(activeProDial = tab) }
+    fun toggleProDial(tab: ProDialTab) {
+        _uiState.update { state ->
+            state.copy(
+                activeProDial = if (state.activeProDial == tab) null else tab,
+                showFnMenu = false
+            )
+        }
+    }
+
+    fun toggleFnMenu() {
+        _uiState.update { it.copy(showFnMenu = !it.showFnMenu, activeProDial = null) }
+    }
+
+    fun closeFnMenu() {
+        _uiState.update { it.copy(showFnMenu = false) }
+    }
+
+    fun cycleDispMode() {
+        updateSettings { s ->
+            val vals = DispOverlayMode.entries
+            val next = vals[(vals.indexOf(s.dispMode) + 1) % vals.size]
+            s.copy(dispMode = next)
+        }
+        showToast("DISP: ${_uiState.value.settings.dispMode.label}")
+    }
+
+    fun toggleOpenGate() {
+        val lens = _uiState.value.activeLens
+        val next = !_uiState.value.videoConfig.enableOpenGate
+        updateVideoConfig { v ->
+            v.copy(
+                enableOpenGate = next,
+                resolution = if (next) VideoResolution.OPEN_GATE_4_3 else VideoResolution.UHD_4K,
+                slowMoProfile = null
+            )
+        }
+        val sizeStr = lens?.let {
+            if (next) "${CameraCapabilitiesProbe.chooseBestOpenGateSize(it).width}×${CameraCapabilitiesProbe.chooseBestOpenGateSize(it).height}"
+            else "16:9"
+        } ?: ""
+        showToast(if (next) "OPEN GATE 4:3 ON ($sizeStr)" else "Open Gate OFF (16:9)")
+    }
+
+    fun cycleNoiseReduction() {
+        updateSettings { s ->
+            val vals = NoiseReductionPreset.entries
+            s.copy(noiseReduction = vals[(vals.indexOf(s.noiseReduction) + 1) % vals.size])
+        }
+        val nr = _uiState.value.settings.noiseReduction
+        showToast("Noise Fix: ${nr.label} (${nr.shortCode})")
+    }
+
+    fun cycleBlurFix() {
+        updateSettings { s ->
+            val vals = BlurFixMode.entries
+            s.copy(blurFix = vals[(vals.indexOf(s.blurFix) + 1) % vals.size])
+        }
+        val bf = _uiState.value.settings.blurFix
+        showToast("Blur Fix: ${bf.label} (${bf.shortCode})")
+    }
+
+    fun cycleCreativeLook() {
+        updateSettings { s ->
+            val vals = CreativeLook.entries
+            s.copy(creativeLook = vals[(vals.indexOf(s.creativeLook) + 1) % vals.size])
+        }
+        val lk = _uiState.value.settings.creativeLook
+        showToast("Look: ${lk.code} · ${lk.label}")
+    }
+
+    fun cycleFocusMode() {
+        updatePro { p ->
+            val next = when (p.focusMode) {
+                FocusModeSetting.AFC -> FocusModeSetting.AFS
+                FocusModeSetting.AFS -> FocusModeSetting.MF
+                FocusModeSetting.MF -> FocusModeSetting.AFC
+            }
+            p.copy(focusMode = next)
+        }
+        showToast("Focus: ${_uiState.value.pro.focusMode.label}")
+    }
+
+    fun cycleOpenGateGuide() {
+        updateVideoConfig { v ->
+            val vals = FrameGuideOption.entries
+            v.copy(openGateGuide = vals[(vals.indexOf(v.openGateGuide) + 1) % vals.size])
+        }
+        showToast("Guide: ${_uiState.value.videoConfig.openGateGuide.label}")
     }
 
     fun onTapToFocus(normX: Float, normY: Float) {
-        _uiState.update { it.copy(focusRingPos = normX to normY) }
+        _uiState.update { it.copy(focusRingPos = normX to normY, showFnMenu = false) }
         camera2Engine.triggerTapToFocus(normX, normY)
         focusRingJob?.cancel()
         focusRingJob = viewModelScope.launch {
@@ -347,8 +425,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun cycleAspectRatio() {
         updateSettings { s ->
             val vals = AspectRatioOption.entries
-            val next = vals[(vals.indexOf(s.aspectRatio) + 1) % vals.size]
-            s.copy(aspectRatio = next)
+            s.copy(aspectRatio = vals[(vals.indexOf(s.aspectRatio) + 1) % vals.size])
         }
     }
 
@@ -362,8 +439,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 options.add(CaptureFormat.RAW_PLUS_JPG)
             }
             val idx = options.indexOf(s.captureFormat).let { if (it < 0) 0 else it }
-            val next = options[(idx + 1) % options.size]
-            s.copy(captureFormat = next)
+            s.copy(captureFormat = options[(idx + 1) % options.size])
         }
         showToast("Format: ${_uiState.value.settings.captureFormat.label}")
     }
@@ -371,13 +447,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun onShutterPressed() {
         val state = _uiState.value
         if (state.isProcessing) return
+        _uiState.update { it.copy(showFnMenu = false) }
 
-        if (state.mode == CameraMode.VIDEO) {
-            if (state.isRecording) {
-                camera2Engine.stopVideoRecording()
-            } else {
-                camera2Engine.startVideoRecording()
-            }
+        if (isVideoMode(state.mode)) {
+            if (state.isRecording) camera2Engine.stopVideoRecording()
+            else camera2Engine.startVideoRecording()
             return
         }
 
@@ -419,40 +493,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun togglePauseVideo() {
-        camera2Engine.togglePauseVideo()
-    }
-
-    fun updateDeviceOrientation(deg: Int) {
-        camera2Engine.updateDeviceOrientation(deg)
-    }
-
-    fun updateLocation(location: Location?) {
-        camera2Engine.updateLocation(location)
-    }
-
-    fun setShowSettings(show: Boolean) {
-        _uiState.update { it.copy(showSettingsSheet = show) }
-    }
-
-    fun setShowDiagnostics(show: Boolean) {
-        _uiState.update { it.copy(showDiagnosticsSheet = show) }
-    }
-
+    fun togglePauseVideo() = camera2Engine.togglePauseVideo()
+    fun updateDeviceOrientation(deg: Int) = camera2Engine.updateDeviceOrientation(deg)
+    fun updateLocation(location: Location?) = camera2Engine.updateLocation(location)
+    fun setShowSettings(show: Boolean) { _uiState.update { it.copy(showSettingsSheet = show, showFnMenu = false) } }
+    fun setShowDiagnostics(show: Boolean) { _uiState.update { it.copy(showDiagnosticsSheet = show, showFnMenu = false) } }
     fun setShowGallery(show: Boolean) {
-        _uiState.update { it.copy(showGallerySheet = show) }
+        _uiState.update { it.copy(showGallerySheet = show, showFnMenu = false) }
         if (show) refreshGallery()
     }
 
     fun refreshGallery() {
         viewModelScope.launch {
             val items = MediaRepository.loadGalleryItems(getApplication())
-            _uiState.update {
-                it.copy(
-                    galleryItems = items,
-                    latestThumbUri = items.firstOrNull()?.uriString
-                )
-            }
+            _uiState.update { it.copy(galleryItems = items, latestThumbUri = items.firstOrNull()?.uriString) }
         }
     }
 
@@ -537,11 +591,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         extensionEngine.unbind()
     }
 
-    fun activeCameraXFacing(): Int {
-        return if (_uiState.value.activeLens?.isBackFacing == false) {
-            CameraSelector.LENS_FACING_FRONT
-        } else {
-            CameraSelector.LENS_FACING_BACK
-        }
-    }
+    fun activeCameraXFacing(): Int =
+        if (_uiState.value.activeLens?.isBackFacing == false) CameraSelector.LENS_FACING_FRONT
+        else CameraSelector.LENS_FACING_BACK
 }

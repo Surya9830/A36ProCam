@@ -6,238 +6,220 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.*
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.a36procam.app.camera.*
-import com.a36procam.app.ui.theme.CinemaGold
-import com.a36procam.app.ui.theme.HdrCyan
-import com.a36procam.app.ui.theme.HorizonGreen
-import com.a36procam.app.ui.theme.RecRed
-import com.a36procam.app.ui.theme.SurfaceGlass
+import com.a36procam.app.ui.theme.*
 
+/**
+ * Authentic Sony Alpha / FX3 top EVF status bar.
+ */
 @Composable
 fun TopControlBar(
     mode: CameraMode,
     lens: LensProfile?,
     settings: CameraSettings,
     videoConfig: VideoConfig,
+    telemetry: LiveTelemetry,
     isRecording: Boolean,
     isHdr10Active: Boolean,
     recordingElapsedMs: Long,
-    onCycleFlash: () -> Unit,
-    onCycleTimer: () -> Unit,
-    onCycleAspect: () -> Unit,
-    onCycleFormat: () -> Unit,
-    onToggle50Mp: () -> Unit,
+    onToggleOpenGate: () -> Unit,
+    onCycleNr: () -> Unit,
     onCycleVideoRes: () -> Unit,
     onCycleVideoFps: () -> Unit,
     onToggleHdr10: () -> Unit,
-    onOpenDiagnostics: () -> Unit,
-    onOpenSettings: () -> Unit,
+    onCycleDisp: () -> Unit,
+    onOpenMenu: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (isRecording) {
-        // Minimal clean recording HUD
-        Row(
-            modifier = modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color.Black.copy(alpha = 0.72f))
-                    .border(1.dp, RecRed.copy(alpha = 0.7f), RoundedCornerShape(20.dp))
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(RecRed)
-                )
-                Text(
-                    text = ColorUtils.formatDuration(recordingElapsedMs),
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    color = Color.White
-                )
-                Text(
-                    text = "${videoConfig.resolution.label}·${videoConfig.fps}",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    color = Color(0xFFCBD5E1)
-                )
-                if (isHdr10Active) {
-                    Text(
-                        text = "HLG10",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = HdrCyan
-                    )
-                }
-            }
-        }
-        return
-    }
+    val isVid = mode == CameraMode.VIDEO || mode == CameraMode.SLOW_QUICK
+    val openGateActive = isVid && (videoConfig.enableOpenGate || videoConfig.resolution == VideoResolution.OPEN_GATE_4_3)
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .background(Color(0xFF060709))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Flash / Torch
-        val flashIcon = when (settings.flashMode) {
-            FlashMode.OFF -> Icons.Rounded.FlashOff
-            FlashMode.AUTO -> Icons.Rounded.FlashAuto
-            FlashMode.ON -> Icons.Rounded.FlashOn
-            FlashMode.TORCH -> Icons.Rounded.Highlight
-        }
-        TopIconChip(
-            icon = flashIcon,
-            active = settings.flashMode != FlashMode.OFF,
-            onClick = onCycleFlash
-        )
-
-        if (mode == CameraMode.VIDEO) {
-            // Video controls: Resolution | FPS | 10-bit HLG
-            TopTextPill(
-                text = videoConfig.slowMoProfile?.label ?: videoConfig.resolution.label,
-                active = true,
-                accentColor = CinemaGold,
-                onClick = onCycleVideoRes
-            )
-            TopTextPill(
-                text = "${videoConfig.slowMoProfile?.maxFps ?: videoConfig.fps}fps",
-                active = videoConfig.fps >= 60 || videoConfig.slowMoProfile != null,
-                accentColor = CinemaGold,
-                onClick = onCycleVideoFps
-            )
-            TopTextPill(
-                text = if (lens?.supportsHlg10 == true && videoConfig.enableHdr10Hlg) "HLG10" else "8-BIT",
-                active = lens?.supportsHlg10 == true && videoConfig.enableHdr10Hlg,
-                accentColor = HdrCyan,
-                onClick = onToggleHdr10
-            )
-        } else {
-            // Photo controls: Timer | Format/RAW | Aspect | 50MP
-            TopTextPill(
-                text = if (settings.timerSeconds == 0) "⏱" else "${settings.timerSeconds}s",
-                active = settings.timerSeconds > 0,
-                onClick = onCycleTimer
-            )
-            TopTextPill(
-                text = settings.captureFormat.label,
-                active = settings.captureFormat != CaptureFormat.JPG,
-                accentColor = if (settings.captureFormat.name.contains("RAW")) HorizonGreen else CinemaGold,
-                onClick = onCycleFormat
-            )
-            TopTextPill(
-                text = settings.aspectRatio.label,
-                active = false,
-                onClick = onCycleAspect
-            )
-            if (lens?.supportsFullHighRes == true) {
-                TopTextPill(
-                    text = if (settings.useFull50Mp) "50M" else "12M",
-                    active = settings.useFull50Mp,
-                    accentColor = CinemaGold,
-                    onClick = onToggle50Mp
+        // Left: Sony Mode Square Badge + Active Quality Flags
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(if (mode == CameraMode.PRO || isVid) SonyOrange else Color.White)
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = mode.sonyBadge,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Color.Black
                 )
+            }
+
+            if (isVid) {
+                EvfBadge(
+                    text = if (openGateActive) "OG 4:3" else videoConfig.resolution.label,
+                    active = openGateActive,
+                    accent = if (openGateActive) HdrCyan else Color.White,
+                    onClick = if (openGateActive) onToggleOpenGate else onCycleVideoRes
+                )
+                EvfBadge(
+                    text = telemetry.activeVideoFpsLabel.ifEmpty { "${videoConfig.fps}p" },
+                    active = false,
+                    accent = Color.White,
+                    onClick = onCycleVideoFps
+                )
+                if (!openGateActive && mode == CameraMode.VIDEO) {
+                    EvfBadge(
+                        text = "OG",
+                        active = false,
+                        accent = HdrCyan,
+                        onClick = onToggleOpenGate
+                    )
+                }
+                EvfBadge(
+                    text = if (lens?.supportsHlg10 == true && videoConfig.enableHdr10Hlg) "HLG" else "8b",
+                    active = isHdr10Active || (lens?.supportsHlg10 == true && videoConfig.enableHdr10Hlg),
+                    accent = HdrCyan,
+                    onClick = onToggleHdr10
+                )
+            } else {
+                EvfBadge(
+                    text = if (settings.useFull50Mp && lens?.supportsFullHighRes == true) "50M" else "12M",
+                    active = settings.useFull50Mp && lens?.supportsFullHighRes == true,
+                    accent = SonyOrange
+                )
+                EvfBadge(
+                    text = settings.captureFormat.shortCode,
+                    active = settings.captureFormat != CaptureFormat.JPG,
+                    accent = if (settings.captureFormat.name.contains("RAW")) HorizonGreen else SonyOrange
+                )
+                EvfBadge(
+                    text = settings.noiseReduction.shortCode,
+                    active = settings.noiseReduction == NoiseReductionPreset.HIGH ||
+                        settings.noiseReduction == NoiseReductionPreset.ULTRA,
+                    accent = HorizonGreen,
+                    onClick = onCycleNr
+                )
+                if (settings.blurFix != BlurFixMode.OFF) {
+                    EvfBadge(
+                        text = settings.blurFix.shortCode,
+                        active = true,
+                        accent = SonyOrange
+                    )
+                }
             }
         }
 
-        // Camera2 Hardware Probe
-        TopIconChip(
-            icon = Icons.Rounded.Memory,
-            active = false,
-            onClick = onOpenDiagnostics
-        )
+        // Center/Right: STBY / ● REC + DISP + MENU
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (isVid) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(if (isRecording) RecRed.copy(alpha = 0.2f) else Color(0xFF171A20))
+                        .border(
+                            0.7.dp,
+                            if (isRecording) RecRed else Color(0xFF333844),
+                            RoundedCornerShape(3.dp)
+                        )
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (isRecording) RecRed else Color(0xFF22C55E))
+                    )
+                    Text(
+                        text = if (isRecording) ColorUtils.formatDuration(recordingElapsedMs) else "STBY",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isRecording) Color.White else HorizonGreen
+                    )
+                }
+            }
 
-        // Settings
-        TopIconChip(
-            icon = Icons.Rounded.Settings,
-            active = false,
-            onClick = onOpenSettings
-        )
+            if (!isRecording) {
+                EvfButton(text = "DISP", onClick = onCycleDisp)
+                EvfButton(text = "MENU", highlight = true, onClick = onOpenMenu)
+            }
+        }
     }
 }
 
 @Composable
-private fun TopIconChip(
-    icon: ImageVector,
-    active: Boolean,
-    onClick: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .size(34.dp)
-            .clip(CircleShape)
-            .background(if (active) CinemaGold.copy(alpha = 0.22f) else SurfaceGlass)
-            .border(
-                width = 0.6.dp,
-                color = if (active) CinemaGold else Color.White.copy(alpha = 0.14f),
-                shape = CircleShape
-            )
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (active) CinemaGold else Color.White,
-            modifier = Modifier.size(18.dp)
-        )
-    }
-}
-
-@Composable
-private fun TopTextPill(
+private fun EvfBadge(
     text: String,
     active: Boolean,
-    accentColor: Color = CinemaGold,
+    accent: Color,
+    onClick: (() -> Unit)? = null
+) {
+    val mod = Modifier
+        .clip(RoundedCornerShape(3.dp))
+        .background(if (active) accent.copy(alpha = 0.16f) else Color(0xFF13161B))
+        .border(0.6.dp, if (active) accent else Color(0xFF2F3440), RoundedCornerShape(3.dp))
+        .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+        .padding(horizontal = 5.dp, vertical = 2.dp)
+    Box(modifier = mod, contentAlignment = Alignment.Center) {
+        Text(
+            text = text,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (active) accent else Color(0xFFD1D5DB)
+        )
+    }
+}
+
+@Composable
+private fun EvfButton(
+    text: String,
+    highlight: Boolean = false,
     onClick: () -> Unit
 ) {
     Box(
         modifier = Modifier
-            .height(30.dp)
-            .clip(RoundedCornerShape(15.dp))
-            .background(if (active) accentColor.copy(alpha = 0.2f) else SurfaceGlass)
+            .clip(RoundedCornerShape(3.dp))
+            .background(if (highlight) Color(0xFF20242C) else Color(0xFF13161B))
             .border(
-                width = 0.6.dp,
-                color = if (active) accentColor else Color.White.copy(alpha = 0.14f),
-                shape = RoundedCornerShape(15.dp)
+                0.7.dp,
+                if (highlight) Color.White.copy(alpha = 0.55f) else Color(0xFF333844),
+                RoundedCornerShape(3.dp)
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 6.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = text,
             fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
-            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-            color = if (active) accentColor else Color.White
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = Color.White
         )
     }
 }

@@ -17,6 +17,7 @@ import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.concurrent.futures.await
+import kotlin.math.abs
 import kotlin.math.atan
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -24,11 +25,11 @@ import kotlin.math.sqrt
 
 /**
  * Probes every Camera2 sensor (including Samsung Galaxy A36 hidden physical/auxiliary IDs
- * such as 56/58/60/23/3) plus CameraX Vendor Extensions (Night, HDR, Bokeh, Face Retouch).
+ * such as 56/58/60/23/3), full-sensor 4:3 Open Gate video sizes, contrast curve tonemap
+ * support, high-speed S&Q profiles, and CameraX Vendor Extensions.
  */
 object CameraCapabilitiesProbe {
 
-    // Known Samsung Galaxy A-series (incl. A36 SM-A366) candidate Camera IDs for safe probing
     private val samsungCandidateIds = listOf(
         "0", "1", "2", "3", "4", "20", "21", "23", "50", "52", "54", "56", "58", "60", "62"
     )
@@ -46,7 +47,6 @@ object CameraCapabilitiesProbe {
         }
         discoveredSet.addAll(standardIds)
 
-        // Discover physical sub-cameras reported by logical multi-camera devices
         standardIds.forEach { id ->
             try {
                 val chars = manager.getCameraCharacteristics(id)
@@ -64,24 +64,20 @@ object CameraCapabilitiesProbe {
             }
         }
 
-        // Safely probe known Samsung aux IDs (many Samsung A-series phones hide UW/Macro IDs)
         samsungCandidateIds.forEach { candidate ->
             if (!discoveredSet.contains(candidate)) {
                 try {
                     val chars = manager.getCameraCharacteristics(candidate)
-                    // Verify it actually has a valid stream config map before keeping
                     val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                     if (map != null) {
                         discoveredSet.add(candidate)
                         probedHidden.add(candidate)
                     }
                 } catch (_: Exception) {
-                    // Hidden/unavailable on this firmware — ignore safely
                 }
             }
         }
 
-        // Probe CameraX vendor extensions once
         val backExtensions = probeCameraXExtensions(context, CameraSelector.LENS_FACING_BACK)
         val frontExtensions = probeCameraXExtensions(context, CameraSelector.LENS_FACING_FRONT)
 
@@ -121,21 +117,11 @@ object CameraCapabilitiesProbe {
             val provider = ProcessCameraProvider.getInstance(context).await()
             val extManager = ExtensionsManager.getInstanceAsync(context, provider).await()
             val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
-            if (extManager.isExtensionAvailable(selector, ExtensionMode.HDR)) {
-                result.add(VendorExtensionType.HDR)
-            }
-            if (extManager.isExtensionAvailable(selector, ExtensionMode.NIGHT)) {
-                result.add(VendorExtensionType.NIGHT)
-            }
-            if (extManager.isExtensionAvailable(selector, ExtensionMode.BOKEH)) {
-                result.add(VendorExtensionType.BOKEH)
-            }
-            if (extManager.isExtensionAvailable(selector, ExtensionMode.FACE_RETOUCH)) {
-                result.add(VendorExtensionType.FACE_RETOUCH)
-            }
-            if (extManager.isExtensionAvailable(selector, ExtensionMode.AUTO)) {
-                result.add(VendorExtensionType.AUTO)
-            }
+            if (extManager.isExtensionAvailable(selector, ExtensionMode.HDR)) result.add(VendorExtensionType.HDR)
+            if (extManager.isExtensionAvailable(selector, ExtensionMode.NIGHT)) result.add(VendorExtensionType.NIGHT)
+            if (extManager.isExtensionAvailable(selector, ExtensionMode.BOKEH)) result.add(VendorExtensionType.BOKEH)
+            if (extManager.isExtensionAvailable(selector, ExtensionMode.FACE_RETOUCH)) result.add(VendorExtensionType.FACE_RETOUCH)
+            if (extManager.isExtensionAvailable(selector, ExtensionMode.AUTO)) result.add(VendorExtensionType.AUTO)
             result
         } catch (_: Exception) {
             result
@@ -188,6 +174,8 @@ object CameraCapabilitiesProbe {
                 caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
             val supportsManualPost =
                 caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING)
+            val tonemapModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
+            val supportsContrastCurve = tonemapModes?.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE) == true
 
             val jpegSizes = safeGetSizes(map, ImageFormat.JPEG)
                 .sortedByDescending { it.width.toLong() * it.height.toLong() }
@@ -215,6 +203,18 @@ object CameraCapabilitiesProbe {
             } catch (_: Exception) {
                 emptyList()
             }
+
+            // Detect ALL true 4:3 Open Gate video resolutions exposed for MediaRecorder
+            // (cap at 3840 long edge so H.265 hardware encoder on Snapdragon 6 Gen 3 handles it smoothly)
+            val openGateSizes = videoSizes
+                .filter { size ->
+                    val r = size.width.toFloat() / size.height.toFloat()
+                    abs(r - (4f / 3f)) <= 0.04f &&
+                        size.width in 960..4096 &&
+                        size.height in 720..3120 &&
+                        (size.width.toLong() * size.height.toLong()) <= 9_500_000L
+                }
+                .sortedByDescending { it.width.toLong() * it.height.toLong() }
 
             val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
             val supportsOis = oisModes?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
@@ -279,7 +279,6 @@ object CameraCapabilitiesProbe {
                 .distinctBy { "${it.width}x${it.height}@${it.maxFps}" }
                 .sortedWith(compareByDescending<HighSpeedProfile> { it.height }.thenByDescending { it.maxFps })
 
-            // Initial provisional role; refined in classifyAndSortLenses
             val initialRole = if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
                 LensRole.FRONT
             } else {
@@ -301,6 +300,7 @@ object CameraCapabilitiesProbe {
                 supportsRaw10 = supportsRaw10,
                 supportsManualSensor = supportsManualSensor,
                 supportsManualPostProc = supportsManualPost,
+                supportsContrastCurve = supportsContrastCurve,
                 supportsFullHighRes = maxHighRes != null,
                 supportsOis = supportsOis,
                 supportsEis = supportsEis,
@@ -320,11 +320,13 @@ object CameraCapabilitiesProbe {
                 highResJpegSizes = highResJpeg,
                 rawSizes = rawSizes.sortedByDescending { it.width.toLong() * it.height.toLong() },
                 videoSizes = videoSizes,
+                openGateVideoSizes = openGateSizes,
                 heicSizes = heicSizes,
                 fpsRanges = fpsRanges,
                 highSpeedProfiles = sortedHs,
                 maxJpegSize = maxJpeg,
                 maxHighResJpegSize = maxHighRes,
+                maxOpenGateVideoSize = openGateSizes.firstOrNull(),
                 maxRawSize = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() },
                 availableExtensions = if (facing == CameraCharacteristics.LENS_FACING_FRONT) frontExt else backExt,
                 sensorWidthMm = sensorW,
@@ -380,7 +382,6 @@ object CameraCapabilitiesProbe {
         chosenMain?.let {
             result.add(it.copy(role = LensRole.MAIN))
             usedIds.add(it.id)
-            // Add virtual 2x lossless-feel crop pill backed by the 50MP IMX882 sensor
             if (it.maxDigitalZoom >= 2f) {
                 result.add(
                     it.copy(
@@ -400,7 +401,6 @@ object CameraCapabilitiesProbe {
             usedIds.add(it.id)
         }
 
-        // Preserve any extra discovered Samsung IDs so Diagnostics & power users can inspect/select them
         raw.filter { !usedIds.contains(it.id) }
             .sortedBy { it.id.toIntOrNull() ?: 999 }
             .forEach { extra ->
@@ -414,20 +414,16 @@ object CameraCapabilitiesProbe {
         return result
     }
 
-    private fun safeGetSizes(map: StreamConfigurationMap, format: Int): List<Size> {
-        return try {
-            map.getOutputSizes(format)?.toList() ?: emptyList()
-        } catch (_: Exception) {
-            emptyList()
-        }
+    private fun safeGetSizes(map: StreamConfigurationMap, format: Int): List<Size> = try {
+        map.getOutputSizes(format)?.toList() ?: emptyList()
+    } catch (_: Exception) {
+        emptyList()
     }
 
-    private fun safeGetHighResSizes(map: StreamConfigurationMap, format: Int): List<Size> {
-        return try {
-            map.getHighResolutionOutputSizes(format)?.toList() ?: emptyList()
-        } catch (_: Exception) {
-            emptyList()
-        }
+    private fun safeGetHighResSizes(map: StreamConfigurationMap, format: Int): List<Size> = try {
+        map.getHighResolutionOutputSizes(format)?.toList() ?: emptyList()
+    } catch (_: Exception) {
+        emptyList()
     }
 
     fun chooseBestPreviewSize(sizes: List<Size>, targetRatio: Float, maxW: Int = 1920, maxH: Int = 1440): Size {
@@ -435,7 +431,7 @@ object CameraCapabilitiesProbe {
         val pool = capped.ifEmpty { sizes }
         return pool.minByOrNull { s ->
             val r = s.width.toFloat() / s.height.toFloat()
-            val ratioDiff = kotlin.math.abs(r - targetRatio)
+            val ratioDiff = abs(r - targetRatio)
             val areaPenalty = if (s.width >= 1280) 0f else 0.35f
             ratioDiff + areaPenalty
         } ?: Size(1440, 1080)
@@ -453,17 +449,35 @@ object CameraCapabilitiesProbe {
         val target = aspect.ratio
         val matching = candidates.filter {
             val r = it.width.toFloat() / it.height.toFloat()
-            kotlin.math.abs(r - target) < 0.08f
+            abs(r - target) < 0.08f
         }
         val pool = matching.ifEmpty { candidates }
         return pool.maxByOrNull { it.width.toLong() * it.height.toLong() } ?: lens.maxJpegSize
     }
 
-    fun chooseBestVideoSize(lens: LensProfile, target: VideoResolution): Size {
+    /**
+     * Picks the highest clean 4:3 Open Gate video size exposed by the lens for MediaRecorder.
+     * Falls back cleanly to standard 1440×1080 or closest 4:3 video size, or 16:9 if unavailable.
+     */
+    fun chooseBestOpenGateSize(lens: LensProfile): Size {
+        // Prefer ~2880×2160 / 2560×1920 / 2048×1536 / 1920×1440 / 1440×1080 (all even H.265 friendly)
+        val goodOg = lens.openGateVideoSizes.filter { it.width % 16 == 0 && it.height % 16 == 0 }
+        return goodOg.firstOrNull()
+            ?: lens.openGateVideoSizes.firstOrNull()
+            ?: lens.videoSizes.firstOrNull {
+                abs((it.width.toFloat() / it.height.toFloat()) - (4f / 3f)) <= 0.08f
+            }
+            ?: Size(1920, 1080)
+    }
+
+    fun chooseBestVideoSize(lens: LensProfile, target: VideoResolution, openGate: Boolean = false): Size {
+        if (openGate || target == VideoResolution.OPEN_GATE_4_3) {
+            return chooseBestOpenGateSize(lens)
+        }
         val exact = lens.videoSizes.firstOrNull { it.width == target.width && it.height == target.height }
         if (exact != null) return exact
         return lens.videoSizes.minByOrNull {
-            kotlin.math.abs(it.width - target.width) + kotlin.math.abs(it.height - target.height)
+            abs(it.width - target.width) + abs(it.height - target.height)
         } ?: Size(1920, 1080)
     }
 

@@ -10,20 +10,31 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
+// Authentic Sony Alpha / FX3 Cinema Line OLED palette
 val OledBlack = Color(0xFF000000)
-val SurfaceObsidian = Color(0xFF111318)
-val SurfaceGlass = Color(0xCC12141A)
-val BorderHairline = Color(0xFF282D38)
-val CinemaGold = Color(0xFFF5C542)
-val CinemaGoldDim = Color(0x33F5C542)
-val RecRed = Color(0xFFFF3B30)
-val HorizonGreen = Color(0xFF34D399)
-val HdrCyan = Color(0xFF38BDF8)
+val SurfaceObsidian = Color(0xFF0D0E12)
+val SurfacePanel = Color(0xFF14161B)
+val SurfaceGlass = Color(0xD90A0B0E)
+val BorderHairline = Color(0xFF2D313A)
+val SonyOrange = Color(0xFFFF6A00)
+val SonyOrangeDim = Color(0x33FF6A00)
+val CinemaGold = SonyOrange // Backwards-compatible alias
+val RecRed = Color(0xFFFF2D20)
+val HorizonGreen = Color(0xFF22C55E)
+val HdrCyan = Color(0xFF00D4FF)
+val FocusAmber = Color(0xFFFFC107)
 val TextPrimary = Color(0xFFF8FAFC)
-val TextSecondary = Color(0xFF94A3B8)
+val TextSecondary = Color(0xFF9CA3AF)
 
-private val A36ColorScheme = darkColorScheme(
-    primary = CinemaGold,
+// Sony MENU rail colors
+val SonyMenuRed = Color(0xFFE11D48)
+val SonyMenuBlue = Color(0xFF0EA5E9)
+val SonyMenuPurple = Color(0xFF8B5CF6)
+val SonyMenuGreen = Color(0xFF10B981)
+val SonyMenuYellow = Color(0xFFF59E0B)
+
+private val A36SonyColorScheme = darkColorScheme(
+    primary = SonyOrange,
     onPrimary = Color.Black,
     secondary = HdrCyan,
     onSecondary = Color.Black,
@@ -31,7 +42,7 @@ private val A36ColorScheme = darkColorScheme(
     onBackground = TextPrimary,
     surface = SurfaceObsidian,
     onSurface = TextPrimary,
-    surfaceVariant = Color(0xFF1B1F27),
+    surfaceVariant = SurfacePanel,
     onSurfaceVariant = TextSecondary,
     error = RecRed,
     outline = BorderHairline
@@ -40,23 +51,23 @@ private val A36ColorScheme = darkColorScheme(
 private val A36Typography = Typography(
     titleLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 18.sp,
-        letterSpacing = 0.2.sp,
+        fontWeight = FontWeight.Bold,
+        fontSize = 17.sp,
+        letterSpacing = 0.5.sp,
         color = TextPrimary
     ),
     titleMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
+        fontSize = 13.sp,
         letterSpacing = 0.4.sp,
         color = TextPrimary
     ),
     labelMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif,
+        fontFamily = FontFamily.Monospace,
         fontWeight = FontWeight.SemiBold,
         fontSize = 11.sp,
-        letterSpacing = 0.8.sp,
+        letterSpacing = 0.5.sp,
         color = TextPrimary
     ),
     labelSmall = TextStyle(
@@ -77,7 +88,7 @@ private val A36Typography = Typography(
 @Composable
 fun A36ProCamTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = A36ColorScheme,
+        colorScheme = A36SonyColorScheme,
         typography = A36Typography,
         content = content
     )

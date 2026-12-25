@@ -1,50 +1,38 @@
-# A36 ProCam
+# A36 ProCam α (v2.0.0-alpha)
 
-Native Android camera app (`Kotlin` + `Jetpack Compose` + `Camera2` + `CameraX Extensions`) engineered specifically to unlock the maximum photo and video capabilities of the **Samsung Galaxy A36 5G** (`SM-A366`, Snapdragon 6 Gen 3, Android 15 / One UI 7+).
+Sony Alpha / FX3-inspired native Android Pro Camera (`Kotlin` + `Jetpack Compose` + `Camera2` + `CameraX Extensions`) tuned specifically for the **Samsung Galaxy A36 5G** (`SM-A366`, Snapdragon 6 Gen 3, Android 15 / One UI 7+).
+
+## What's New in v2.0.0-alpha
+- **Open Gate (`OG 4:3`) Full-Sensor Video Recording**
+  - Dynamically probes every true 4:3 video resolution exposed for `MediaRecorder` on each lens and records full sensor height instead of cropping to 16:9.
+  - Overlay selectable **Open Gate Frame Guides**: `16:9`, `2.39:1` Cinema Anamorphic, or `9:16` Vertical Reels/Shorts.
+- **Ultra Wide Video Noise Fix & Per-Lens Quality Tuning**
+  - Forces **`NOISE_REDUCTION_MODE_HIGH_QUALITY`**, **`HOT_PIXEL_MODE_HIGH_QUALITY`**, **`SHADING_MODE_HIGH_QUALITY`**, and **`COLOR_CORRECTION_MODE_HIGH_QUALITY`** during **video recording and preview** (not just still photos!).
+  - **UW Low-Noise Mode** (ON by default): applies HQ denoise with restrained edge sharpening (`EDGE_MODE_FAST` to prevent crunchy grain halos) and caps Ultra Wide/Macro video at an adaptive **30p** shutter budget so the 8MP GC08A3 gathers more light per frame instead of spiking ISO noise.
+  - **50Hz / 60Hz / Auto Anti-Banding** (`50Hz` default for India AC lighting) to eliminate indoor flicker bands.
+  - HEVC encoding bitrate up to **`120 Mbps`**, plus live **`HIGH ISO NR`** and **`SLOW SHUTTER`** EVF warning chips.
+- **Blur Fix Burst (`BF+`) + Chroma/Luma Denoise**
+  - Captures a fast 4-frame burst, scores every frame with **Laplacian variance sharpness**, discards blurry frames, aligns & stacks the sharpest frames, applies **edge-preserving chroma + mild luma denoise**, and finishes with noise-gated unsharp sharpening.
+- **Sony Creative Looks** (`ST`, `PT`, `NT`, `VV`, `FL`, `BW`, `LOG`)
+  - Hardware `TonemapCurve` (when supported) + software grading for computational HDR+/Night/BlurFix shots.
+- **Authentic Sony Alpha / FX3 UI**
+  - Top EVF status strip (`[M] / [OG 4:3] / [NR++] / [BF+] / [HLG] / [STBY | ● REC] / DISP / MENU`).
+  - Bottom single-line **LCD Exposure Strip** (`SS | F1.8 | ISO | EV | WB | AF | LOOK | AE-L`) with expandable **ticked ruler control wheel & Sony Orange center needle**.
+  - Iconic **2×6 `Fn` Quick Menu**, color-coded **left-rail tabbed `MENU`**, `DISP` modes (`FULL` / `INFO` / `CLEAN`), **CH1/CH2 dual audio meters**, **`S&Q` Slow-Mo mode**, focal-length prime lens badges (`16mm / 25mm / 50mm / MAC`), and physical **`PLAY | Fn | Shutter | C1 (Probe) | FLIP`** deck.
 
 ## Samsung Galaxy A36 5G Hardware Mapping
-| Lens | Sensor / Specs | Features in A36 ProCam |
+| Lens | Sensor / Specs | Notes |
 | --- | --- | --- |
-| **1x Wide Main** | Sony IMX882, 50MP, f/1.8, PDAF, OIS (`ID 0 / 23 / 56`) | **12.5MP binned & Full 50MP**, **RAW / RAW+JPG (DNG)**, OIS, Manual ISO/Shutter/MF/WB |
-| **2x Crop** | Virtual 2x crop backed by IMX882 | Quick crisp 2x framing pill with pinch zoom up to hardware max |
-| **0.6x Ultra Wide** | GalaxyCore GC08A3, 8MP, f/2.2 (`ID 2 / 58`) | Max-quality JPG/HEIC, Video, HDR+/Night stack (auto-notifies where Samsung locks RAW) |
-| **Macro** | GalaxyCore GC05A3, 5MP, f/2.4 (`ID 60`) | Direct Macro ID switch, Focus Peaking, **RAW DNG** support when exposed |
-| **Front Selfie** | GalaxyCore GC12A2, 12MP, f/2.2 (`ID 1 / 3`) | 4K@30 / 1080p@30, **10-bit HLG HDR video**, mirror toggle, vendor Portrait/Retouch |
+| **16mm (0.6x)** | GalaxyCore GC08A3, 8MP, f/2.2 (`ID 2 / 58`) | UW Low-Noise video tuned (JPG/HEIC/Open Gate/Video; Samsung locks RAW) |
+| **25mm (1x)** | Sony IMX882, 50MP, f/1.8, PDAF, OIS (`ID 0 / 23 / 56`) | Full 50MP or 12.5MP, **RAW DNG**, OIS, Open Gate 4:3, HLG10 |
+| **50mm (2x)** | Virtual 2x crop backed by IMX882 | Quick portrait/street framing pill |
+| **MAC** | GalaxyCore GC05A3, 5MP, f/2.4 (`ID 60`) | Close-up lens with Focus Peaking & RAW DNG support |
+| **SELFIE** | GalaxyCore GC12A2, 12MP, f/2.2 (`ID 1 / 3`) | 4K@30 / 1080p@30, 10-bit HLG10 video, mirror toggle |
 
-> **Samsung Camera2 API note:** Samsung One UI marks some Galaxy A36 lenses as `LIMITED`, locks `RAW` on the Ultra Wide and Front sensors, and may hide auxiliary IDs (`56`, `58`, `60`) from `cameraIdList`. A36 ProCam safely probes both standard and hidden Samsung aux IDs, shows a live **Camera2 & Sensor Probe** report (memory chip icon in the top bar), and automatically falls back cleanly without crashing.
-
-## Features
-- **Max Quality ISP Flags** (`EDGE_MODE`, `NOISE_REDUCTION_MODE`, `COLOR_CORRECTION_MODE`, `TONEMAP_MODE`, `HOT_PIXEL_MODE`, `SHADING_MODE` all set to `HIGH_QUALITY`), **JPEG Q100**, **HEIC**, **RAW (DNG)**, and **RAW+JPG** pairing.
-- **Pro Manual Controls**: ISO, Shutter Speed (`1/12000s`–`30s` capped to device range), EV compensation, Manual Focus (`AF-C` / `AF-S` / `MF`), White Balance presets + **Kelvin slider** (`2200K–9500K` via `RggbChannelVector`), Tap-to-Focus/Meter, and AE/AF Lock.
-- **Computational HDR+ & Night Mode**:
-  - **HDR+**: Captures 3 or 5 exposure-bracketed frames, aligns handheld shift, and fuses highlights/shadows using Mertens-style well-exposedness weighting + subtle tone curve & noise-gated unsharp sharpening.
-  - **Night**: Captures 3, 5, or 7 frames with OIS, aligns shifts, merges with motion/ghost rejection, lifts shadows gently, and sharpens micro-detail.
-  - Toggle **Prefer Samsung ISP Extensions** in Settings to switch between our custom stacker and Samsung's vendor CameraX extensions (`HDR`, `NIGHT`, `BOKEH`, `FACE_RETOUCH`).
-- **Pro Video**:
-  - **4K@30fps**, **1080p@60fps**, **1080p@30fps**, **720p@60fps**, plus **High-Speed Slow-Mo** (`createConstrainedHighSpeedCaptureSession`) when exposed by the sensor.
-  - **10-bit HDR (`HLG10` / `HEVC Main10HDR10`)** toggle when supported on API 33+.
-  - Selectable high bitrate (`35 / 60 / 85 / 100 Mbps`), independent **OIS** & **Gyro-EIS / Preview Stabilization** toggles, Pause/Resume, live audio level meter, and still **Snapshot during recording**.
-- **Pro Viewfinder Overlays** (pure OLED `#000000` theme):
-  - Live **RGB + Luminance Histogram** with clip warning
-  - Real-time Sobel **Focus Peaking** (Gold / Red / Cyan / Green)
-  - **Zebra Stripes** (`≥95%` overexposure warning)
-  - Composition Grid (`3×3`, `4×4`, Golden Ratio) & **Virtual Horizon Spirit Level**
-- **Built-in Gallery & Diagnostics**:
-  - MediaStore saving to `DCIM/A36ProCam`
-  - Pinch-to-zoom viewer, **EXIF inspector**, `RAW`/`VIDEO` badges, Share & Delete
-  - **Volume Up/Down** physical shutter support & self-timer (`3s / 10s`)
-  - Live **Camera2 & Sensor Probe** listing every discovered lens, hardware level, RAW/RAW10, OIS/EIS, HLG10, 50MP high-res, slow-mo profiles, and direct tap-to-switch Camera ID selection.
-
-## Build & Install
-Built APK: `app/build/outputs/apk/debug/app-debug.apk`
-
-Install over USB debugging:
-```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
-Or copy `app-debug.apk` to your Galaxy A36 and open it to sideload (allow "Install unknown apps").
-
-To rebuild from source:
-```bash
-gradle assembleDebug --no-daemon
-```
+## Download & Install
+- **Direct APK:** [A36ProCam-v2.0.0-alpha-debug.apk](https://github.com/Surya9830/A36ProCam/raw/apk-release/A36ProCam-v2.0.0-alpha-debug.apk)
+- **USB Debug Install:**
+  ```bash
+  adb install -r app/build/outputs/apk/debug/app-debug.apk
+  ```
+- Installs cleanly **over v1.0.0** (`versionCode 2`).

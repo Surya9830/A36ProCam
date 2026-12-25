@@ -4,7 +4,6 @@ import android.graphics.SurfaceTexture
 import android.view.TextureView
 import android.view.ViewGroup
 import androidx.camera.view.PreviewView
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -52,7 +51,6 @@ fun CameraScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val haptic = LocalHapticFeedback.current
 
-    // Shutter visual flash animation
     var flashVisible by remember { mutableStateOf(false) }
     LaunchedEffect(state.shutterFlashTick) {
         if (state.shutterFlashTick > 0) {
@@ -67,7 +65,6 @@ fun CameraScreen(
         label = "shutterFlash"
     )
 
-    // Seamlessly switch between ProCamera2Engine and CameraX Vendor Extensions
     val previewViewHolder = remember { mutableStateOf<PreviewView?>(null) }
     LaunchedEffect(
         state.useVendorExtensionActive,
@@ -105,6 +102,12 @@ fun CameraScreen(
         return
     }
 
+    val isVideo = state.mode == CameraMode.VIDEO || state.mode == CameraMode.SLOW_QUICK
+    val openGateActive = isVideo && (state.videoConfig.enableOpenGate || state.videoConfig.resolution == VideoResolution.OPEN_GATE_4_3)
+    val uwLowNoiseActive = isVideo &&
+        state.videoConfig.uwLowNoiseMode &&
+        (state.activeLens?.role == LensRole.ULTRAWIDE || state.activeLens?.role == LensRole.MACRO)
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -112,75 +115,76 @@ fun CameraScreen(
             .systemBarsPadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top Control Bar
+            // 1. Authentic Sony Top EVF Status Strip
             TopControlBar(
                 mode = state.mode,
                 lens = state.activeLens,
                 settings = state.settings,
                 videoConfig = state.videoConfig,
+                telemetry = state.telemetry,
                 isRecording = state.isRecording,
                 isHdr10Active = state.isActiveVideoHdr10,
                 recordingElapsedMs = state.recordingElapsedMs,
-                onCycleFlash = {
+                onToggleOpenGate = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    viewModel.cycleFlash()
+                    viewModel.toggleOpenGate()
                 },
-                onCycleTimer = viewModel::cycleTimer,
-                onCycleAspect = viewModel::cycleAspectRatio,
-                onCycleFormat = viewModel::cycleFormat,
-                onToggle50Mp = {
-                    val next = !state.settings.useFull50Mp
-                    viewModel.updateSettings { it.copy(useFull50Mp = next) }
-                    viewModel.showToast(if (next) "50MP full-res enabled (Main)" else "12.5MP quad-binned enabled")
+                onCycleNr = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.cycleNoiseReduction()
                 },
                 onCycleVideoRes = {
-                    val vals = VideoResolution.entries
+                    val vals = listOf(VideoResolution.UHD_4K, VideoResolution.FHD_1080P, VideoResolution.HD_720P, VideoResolution.OPEN_GATE_4_3)
                     val next = vals[(vals.indexOf(state.videoConfig.resolution) + 1) % vals.size]
                     viewModel.updateVideoConfig {
                         it.copy(
                             resolution = next,
+                            enableOpenGate = next == VideoResolution.OPEN_GATE_4_3,
                             slowMoProfile = null,
                             fps = if (next == VideoResolution.UHD_4K) 30 else it.fps
                         )
                     }
-                    viewModel.showToast("Video: ${next.label}")
+                    viewModel.showToast("Movie: ${next.sonyCode}")
                 },
                 onCycleVideoFps = {
-                    val nextFps = if (state.videoConfig.resolution == VideoResolution.UHD_4K) {
-                        30 // Galaxy A36 caps 4K at 30fps on hardware
-                    } else if (state.videoConfig.fps == 30) 60 else 30
-                    if (state.videoConfig.resolution == VideoResolution.UHD_4K) {
-                        viewModel.showToast("Galaxy A36 4K max is 30fps (use 1080p for 60fps)")
+                    val isUwProtected = state.videoConfig.uwLowNoiseMode &&
+                        (state.activeLens?.role == LensRole.ULTRAWIDE || state.activeLens?.role == LensRole.MACRO)
+                    val nextFps = when {
+                        state.videoConfig.resolution == VideoResolution.UHD_4K -> 30
+                        isUwProtected -> 30
+                        state.videoConfig.fps == 24 -> 30
+                        state.videoConfig.fps == 30 -> 60
+                        else -> 24
+                    }
+                    if (isUwProtected) {
+                        viewModel.showToast("UW Low-Noise caps at 30p (disable in Fn for 60p)")
+                    } else if (state.videoConfig.resolution == VideoResolution.UHD_4K) {
+                        viewModel.showToast("A36 4K max is 30p (use 1080p for 60p)")
                     }
                     viewModel.updateVideoConfig { it.copy(fps = nextFps, slowMoProfile = null) }
                 },
                 onToggleHdr10 = {
                     val supports = state.activeLens?.supportsHlg10 == true
-                    if (!supports) {
-                        viewModel.showToast("HLG10 HDR not exposed on this lens")
-                    } else {
+                    if (!supports) viewModel.showToast("HLG10 unsupported on this lens")
+                    else {
                         val next = !state.videoConfig.enableHdr10Hlg
                         viewModel.updateVideoConfig { it.copy(enableHdr10Hlg = next) }
-                        viewModel.showToast(if (next) "10-bit HLG HDR enabled" else "8-bit video")
+                        viewModel.showToast(if (next) "10-bit HLG HDR ON" else "8-bit HEVC")
                     }
                 },
-                onOpenDiagnostics = { viewModel.setShowDiagnostics(true) },
-                onOpenSettings = { viewModel.setShowSettings(true) }
+                onCycleDisp = viewModel::cycleDispMode,
+                onOpenMenu = { viewModel.setShowSettings(true) }
             )
 
-            // Viewfinder Area
+            // 2. Viewfinder with Sony EVF Frame Marks, Open Gate Guides, Histogram, Peaking/Zebra & Level
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .padding(horizontal = 4.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color(0xFF060709))
+                    .background(Color(0xFF040507))
                     .pointerInput(state.activeLens?.id) {
                         detectTransformGestures { _, _, zoom, _ ->
-                            if (zoom != 1f) {
-                                viewModel.setZoom(state.zoomRatio * zoom)
-                            }
+                            if (zoom != 1f) viewModel.setZoom(state.zoomRatio * zoom)
                         }
                     }
                     .pointerInput(state.activeLens?.id) {
@@ -217,34 +221,24 @@ fun CameraScreen(
                                     ViewGroup.LayoutParams.MATCH_PARENT
                                 )
                                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                    override fun onSurfaceTextureAvailable(
-                                        surface: SurfaceTexture,
-                                        width: Int,
-                                        height: Int
-                                    ) {
+                                    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
                                         viewModel.camera2Engine.attachTextureView(this@apply)
                                         val lens = viewModel.uiState.value.activeLens ?: return
                                         viewModel.camera2Engine.configureAndOpen(
-                                            lens = lens,
-                                            mode = viewModel.uiState.value.mode,
-                                            settings = viewModel.uiState.value.settings,
-                                            pro = viewModel.uiState.value.pro,
-                                            videoConfig = viewModel.uiState.value.videoConfig
+                                            lens, viewModel.uiState.value.mode,
+                                            viewModel.uiState.value.settings,
+                                            viewModel.uiState.value.pro,
+                                            viewModel.uiState.value.videoConfig
                                         )
                                     }
 
-                                    override fun onSurfaceTextureSizeChanged(
-                                        surface: SurfaceTexture,
-                                        width: Int,
-                                        height: Int
-                                    ) {
+                                    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
                                         val lens = viewModel.uiState.value.activeLens ?: return
                                         viewModel.camera2Engine.configureAndOpen(
-                                            lens = lens,
-                                            mode = viewModel.uiState.value.mode,
-                                            settings = viewModel.uiState.value.settings,
-                                            pro = viewModel.uiState.value.pro,
-                                            videoConfig = viewModel.uiState.value.videoConfig
+                                            lens, viewModel.uiState.value.mode,
+                                            viewModel.uiState.value.settings,
+                                            viewModel.uiState.value.pro,
+                                            viewModel.uiState.value.videoConfig
                                         )
                                     }
 
@@ -257,25 +251,31 @@ fun CameraScreen(
                                 }
                             }
                         },
-                        update = { tv ->
-                            viewModel.camera2Engine.attachTextureView(tv)
-                        },
+                        update = { tv -> viewModel.camera2Engine.attachTextureView(tv) },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
 
-                // Focus Peaking & Zebra Overlay
+                // Peaking / Zebra Overlay
                 if (!state.useVendorExtensionActive &&
                     (state.settings.showFocusPeaking || state.settings.showZebra)
                 ) {
                     AnalysisOverlayImage(bitmap = state.overlayBitmap)
                 }
 
-                // Composition Grid
-                CompositionGridOverlay(gridMode = state.settings.gridMode)
+                // Open Gate Crop Frame Guides
+                if (openGateActive) {
+                    OpenGateGuideOverlay(guide = state.videoConfig.openGateGuide)
+                }
+
+                // Composition Grid (hidden in CLEAN DISP mode)
+                if (state.settings.dispMode != DispOverlayMode.CLEAN) {
+                    CompositionGridOverlay(gridMode = state.settings.gridMode)
+                    SonyCornerMarksOverlay()
+                }
 
                 // Virtual Horizon Level
-                if (state.settings.showLevel) {
+                if (state.settings.showLevel && state.settings.dispMode == DispOverlayMode.FULL) {
                     VirtualHorizonOverlay(
                         rollDeg = state.telemetry.levelRollDeg,
                         isAligned = state.telemetry.isLevelAligned
@@ -284,136 +284,116 @@ fun CameraScreen(
 
                 // Focus Reticle
                 state.focusRingPos?.let { (nx, ny) ->
-                    FocusReticleOverlay(
-                        normX = nx,
-                        normY = ny,
-                        isLocked = state.pro.aeAfLocked
-                    )
+                    FocusReticleOverlay(normX = nx, normY = ny, isLocked = state.pro.aeAfLocked)
                 }
 
-                // Shutter flash pulse
                 if (flashAlpha > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .alpha(flashAlpha)
-                            .background(Color.White)
-                    )
+                    Box(modifier = Modifier.fillMaxSize().alpha(flashAlpha).background(Color.White))
                 }
 
-                // Top-left Live Histogram & Top-right Telemetry / Vendor badge
-                if (!state.useVendorExtensionActive && state.settings.showHistogram) {
+                // Top-left Live RGB Histogram
+                if (!state.useVendorExtensionActive &&
+                    state.settings.showHistogram &&
+                    state.settings.dispMode == DispOverlayMode.FULL
+                ) {
                     LiveHistogramBadge(
                         telemetry = state.telemetry,
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(12.dp)
+                        modifier = Modifier.align(Alignment.TopStart).padding(10.dp)
                     )
                 }
 
+                // Top-right Live Telemetry & Alerts (Open Gate, UW NR, High ISO, Blur Risk, CH1/CH2 Audio)
                 Column(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(12.dp),
+                    modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
                     horizontalAlignment = Alignment.End,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     if (state.useVendorExtensionActive) {
-                        Box(
+                        Text(
+                            text = "SAMSUNG ${viewModel.currentVendorExtensionType().label.uppercase()}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = HdrCyan,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(HdrCyan.copy(alpha = 0.25f))
-                                .border(0.6.dp, HdrCyan, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                        ) {
-                            Text(
-                                text = "SAMSUNG ${viewModel.currentVendorExtensionType().label.uppercase()}",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = HdrCyan
-                            )
-                        }
-                    } else {
-                        TelemetryChipBar(
-                            iso = state.telemetry.iso,
-                            exposureNs = state.telemetry.exposureTimeNs,
-                            rollDeg = state.telemetry.levelRollDeg,
-                            is50MpActive = state.settings.useFull50Mp &&
-                                state.activeLens?.supportsFullHighRes == true &&
-                                state.mode != CameraMode.VIDEO,
-                            isRawActive = state.activeLens?.supportsRaw == true &&
-                                (state.settings.captureFormat == CaptureFormat.RAW ||
-                                    state.settings.captureFormat == CaptureFormat.RAW_PLUS_JPG) &&
-                                state.mode != CameraMode.VIDEO
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(Color.Black.copy(alpha = 0.72f))
+                                .border(0.6.dp, HdrCyan, RoundedCornerShape(3.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    } else if (state.settings.dispMode != DispOverlayMode.CLEAN) {
+                        TelemetryStatusStack(
+                            telemetry = state.telemetry,
+                            isVideo = isVideo,
+                            openGateActive = openGateActive,
+                            openGateGuide = state.videoConfig.openGateGuide,
+                            uwLowNoiseActive = uwLowNoiseActive
                         )
                     }
-
                     if (state.isRecording && state.videoConfig.recordAudio) {
                         AudioMeterBar(amplitude = state.audioAmplitude)
                     }
                 }
 
-                // Self-timer Countdown
+                // Timer countdown
                 if (state.timerCountdown > 0) {
                     Text(
                         text = "${state.timerCountdown}",
-                        fontSize = 84.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = CinemaGold,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 82.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = SonyOrange,
                         modifier = Modifier.align(Alignment.Center)
                     )
                 }
 
-                // Computational HDR+ / Night stacking overlay
+                // Computational Merge Banner (HDR+ / Night / Blur Fix Burst)
                 if (state.isProcessing) {
                     Row(
                         modifier = Modifier
                             .align(Alignment.Center)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color.Black.copy(alpha = 0.82f))
-                            .border(1.dp, CinemaGold.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
-                            .padding(horizontal = 18.dp, vertical = 12.dp),
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color.Black.copy(alpha = 0.88f))
+                            .border(1.dp, SonyOrange, RoundedCornerShape(4.dp))
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         CircularProgressIndicator(
-                            color = CinemaGold,
-                            strokeWidth = 2.5.dp,
-                            modifier = Modifier.size(20.dp)
+                            color = SonyOrange,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
                         )
                         Text(
                             text = state.processingMessage,
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
+                            fontSize = 10.5.sp,
                             color = Color.White
                         )
                     }
                 }
 
-                // Status toast pill
+                // Toast Notification Pill
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.statusToast != null,
                     enter = fadeIn(),
                     exit = fadeOut(),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 58.dp)
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 48.dp)
                 ) {
                     Text(
                         text = state.statusToast ?: "",
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
+                        fontSize = 10.5.sp,
                         color = Color.White,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color.Black.copy(alpha = 0.78f))
-                            .border(0.6.dp, CinemaGold.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
-                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Color.Black.copy(alpha = 0.86f))
+                            .border(0.7.dp, SonyOrange, RoundedCornerShape(3.dp))
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
                     )
                 }
 
-                // Lens selector floating at bottom of viewfinder
+                // Focal-length prime lens pills (16mm / 25mm / 50mm / MAC)
                 LensSelectorBar(
                     lenses = state.lenses,
                     activeLens = state.activeLens,
@@ -422,27 +402,73 @@ fun CameraScreen(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         viewModel.selectLens(lens)
                     },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 14.dp)
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp)
                 )
             }
 
-            Spacer(Modifier.height(6.dp))
-
-            // Pro Manual Controls Drawer (only in PRO mode)
-            if (state.mode == CameraMode.PRO && !state.isRecording) {
-                ProControlsPanel(
+            // 3. Sony Fn (Function) Quick 2×6 Menu (toggled from Fn button)
+            if (state.showFnMenu && !state.isRecording) {
+                SonyFnMenu(
                     lens = state.activeLens,
+                    settings = state.settings,
                     pro = state.pro,
-                    activeDial = state.activeProDial,
-                    onSelectDial = viewModel::setActiveProDial,
-                    onUpdatePro = viewModel::updatePro
+                    videoConfig = state.videoConfig,
+                    onToggleOpenGate = viewModel::toggleOpenGate,
+                    onCycleGuide = viewModel::cycleOpenGateGuide,
+                    onCycleNr = viewModel::cycleNoiseReduction,
+                    onCycleBlurFix = viewModel::cycleBlurFix,
+                    onCycleLook = viewModel::cycleCreativeLook,
+                    onCycleFormat = viewModel::cycleFormat,
+                    onCycleFocus = viewModel::cycleFocusMode,
+                    onToggleUwLowNoise = {
+                        val next = !state.videoConfig.uwLowNoiseMode
+                        viewModel.updateVideoConfig { it.copy(uwLowNoiseMode = next) }
+                        viewModel.showToast(if (next) "UW Low-Noise Video ON" else "UW Low-Noise OFF")
+                    },
+                    onToggleHlg10 = {
+                        val next = !state.videoConfig.enableHdr10Hlg
+                        viewModel.updateVideoConfig { it.copy(enableHdr10Hlg = next) }
+                        viewModel.showToast(if (next) "HLG10 HDR ON" else "8-bit HEVC")
+                    },
+                    onCycleFlash = viewModel::cycleFlash,
+                    onCycleTimer = viewModel::cycleTimer,
+                    onTogglePeaking = {
+                        viewModel.updateSettings { it.copy(showFocusPeaking = !it.showFocusPeaking) }
+                    },
+                    onToggleZebra = {
+                        viewModel.updateSettings { it.copy(showZebra = !it.showZebra) }
+                    },
+                    onToggle50Mp = {
+                        val next = !state.settings.useFull50Mp
+                        viewModel.updateSettings { it.copy(useFull50Mp = next) }
+                        viewModel.showToast(if (next) "50MP full-res ON" else "12.5MP binned ON")
+                    },
+                    onClose = viewModel::closeFnMenu
                 )
-                Spacer(Modifier.height(4.dp))
             }
 
-            // Camera Mode Carousel
+            // 4. Sony Bottom LCD Exposure Strip + Expandable Ruler Wheel
+            if (!state.showFnMenu) {
+                SonyExposureStripAndDial(
+                    lens = state.activeLens,
+                    mode = state.mode,
+                    pro = state.pro,
+                    settings = state.settings,
+                    telemetry = state.telemetry,
+                    activeDial = state.activeProDial,
+                    onToggleDial = { tab ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        viewModel.toggleProDial(tab)
+                    },
+                    onUpdatePro = viewModel::updatePro,
+                    onSelectLook = { look ->
+                        viewModel.updateSettings { it.copy(creativeLook = look) }
+                        viewModel.showToast("Look: ${look.code} · ${look.label}")
+                    }
+                )
+            }
+
+            // 5. Sony Mode Dial Strip
             ModeCarouselBar(
                 activeMode = state.mode,
                 isRecording = state.isRecording,
@@ -452,18 +478,24 @@ fun CameraScreen(
                 }
             )
 
-            // Bottom Shutter Dock
+            // 6. Sony Physical Control Deck: PLAY | Fn | Shutter | C1 (Probe) | FLIP
             ShutterDock(
                 mode = state.mode,
                 isRecording = state.isRecording,
                 isRecordingPaused = state.isRecordingPaused,
                 isProcessing = state.isProcessing,
+                fnOpen = state.showFnMenu,
                 latestThumbUri = state.latestThumbUri,
                 onOpenGallery = { viewModel.setShowGallery(true) },
+                onToggleFn = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.toggleFnMenu()
+                },
                 onShutterClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     viewModel.onShutterPressed()
                 },
+                onOpenProbe = { viewModel.setShowDiagnostics(true) },
                 onFlipCamera = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     viewModel.flipFrontBack()
@@ -518,19 +550,20 @@ private fun PermissionGate(onRequestPermissions: () -> Unit) {
         Icon(
             imageVector = Icons.Rounded.CameraAlt,
             contentDescription = null,
-            tint = CinemaGold,
+            tint = SonyOrange,
             modifier = Modifier.size(64.dp)
         )
         Spacer(Modifier.height(18.dp))
         Text(
-            text = "A36 ProCam",
-            fontSize = 26.sp,
-            fontWeight = FontWeight.Bold,
+            text = "A36 ProCam  α",
+            fontFamily = FontFamily.Monospace,
+            fontSize = 24.sp,
+            fontWeight = FontWeight.ExtraBold,
             color = Color.White
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "Grant Camera & Microphone access to unlock your Galaxy A36's 50MP IMX882 sensor, RAW DNG, 10-bit HLG video, Ultra Wide, Macro, HDR+ & Night multi-frame engines.",
+            text = "Sony Alpha-inspired Cinema & Pro Camera built for your Galaxy A36 5G — Open Gate 4:3, Ultra Wide Noise Fix, Blur Fix Burst, Creative Looks, RAW DNG, and 10-bit HLG10 video.",
             fontSize = 13.sp,
             color = TextSecondary,
             textAlign = TextAlign.Center
@@ -538,14 +571,12 @@ private fun PermissionGate(onRequestPermissions: () -> Unit) {
         Spacer(Modifier.height(24.dp))
         Button(
             onClick = onRequestPermissions,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = CinemaGold,
-                contentColor = Color.Black
-            ),
-            shape = RoundedCornerShape(14.dp)
+            colors = ButtonDefaults.buttonColors(containerColor = SonyOrange, contentColor = Color.Black),
+            shape = RoundedCornerShape(4.dp)
         ) {
             Text(
-                text = "Enable Camera Access",
+                text = "ENABLE CAMERA ACCESS",
+                fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
             )

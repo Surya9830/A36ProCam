@@ -152,17 +152,24 @@ fun DiagnosticsSheet(
                             color = TextSecondary
                         )
 
+                        Text(
+                            text = "Open Gate 4:3: ${lens.openGateLabel} (${lens.openGateVideoSizes.size} modes)",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            color = if (lens.maxOpenGateVideoSize != null) HdrCyan else TextSecondary
+                        )
+
                         // Capability chips
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             CapBadge("RAW", lens.supportsRaw, HorizonGreen)
-                            CapBadge("RAW10", lens.supportsRaw10, HorizonGreen)
-                            CapBadge("OIS", lens.supportsOis, CinemaGold)
-                            CapBadge("EIS", lens.supportsEis, CinemaGold)
+                            CapBadge("OG4:3", lens.maxOpenGateVideoSize != null, HdrCyan)
+                            CapBadge("OIS", lens.supportsOis, SonyOrange)
+                            CapBadge("EIS", lens.supportsEis, SonyOrange)
                             CapBadge("HLG10", lens.supportsHlg10, HdrCyan)
-                            CapBadge("50MP", lens.supportsFullHighRes, CinemaGold)
+                            CapBadge("CURVE", lens.supportsContrastCurve, SonyOrange)
                         }
 
                         if (lens.availableExtensions.isNotEmpty()) {
