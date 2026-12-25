@@ -1,0 +1,3 @@
+-keepattributes *Annotation*
+-keep class androidx.camera.** { *; }
+-keep class com.a36procam.app.** { *; }

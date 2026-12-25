@@ -1,0 +1,547 @@
+package com.a36procam.app.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.location.Location
+import android.net.Uri
+import androidx.camera.core.CameraSelector
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.a36procam.app.camera.*
+import com.a36procam.app.data.CameraPreferences
+import com.a36procam.app.data.ExifMetadata
+import com.a36procam.app.data.MediaRepository
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class CameraUiState(
+    val isInitialized: Boolean = false,
+    val hasCameraPermission: Boolean = false,
+    val hasAudioPermission: Boolean = false,
+    val diagnostics: DeviceDiagnostics? = null,
+    val lenses: List<LensProfile> = emptyList(),
+    val activeLens: LensProfile? = null,
+    val mode: CameraMode = CameraMode.PHOTO,
+    val settings: CameraSettings = CameraSettings(),
+    val pro: ProManualState = ProManualState(),
+    val videoConfig: VideoConfig = VideoConfig(),
+    val zoomRatio: Float = 1f,
+    val telemetry: LiveTelemetry = LiveTelemetry(),
+    val overlayBitmap: Bitmap? = null,
+    val focusRingPos: Pair<Float, Float>? = null,
+    val statusToast: String? = null,
+    val isProcessing: Boolean = false,
+    val processingMessage: String = "",
+    val shutterFlashTick: Int = 0,
+    val timerCountdown: Int = 0,
+    val isRecording: Boolean = false,
+    val isRecordingPaused: Boolean = false,
+    val recordingElapsedMs: Long = 0L,
+    val isActiveVideoHdr10: Boolean = false,
+    val audioAmplitude: Float = 0f,
+    val useVendorExtensionActive: Boolean = false,
+    val latestThumbUri: String? = null,
+    val galleryItems: List<MediaItem> = emptyList(),
+    val selectedExif: ExifMetadata? = null,
+    val showSettingsSheet: Boolean = false,
+    val showDiagnosticsSheet: Boolean = false,
+    val showGallerySheet: Boolean = false,
+    val activeProDial: ProDialTab = ProDialTab.ISO
+)
+
+enum class ProDialTab(val label: String) {
+    ISO("ISO"),
+    SHUTTER("SS"),
+    EV("EV"),
+    FOCUS("MF"),
+    WB("WB")
+}
+
+class CameraViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val prefs = CameraPreferences(application)
+    private val _uiState = MutableStateFlow(
+        CameraUiState(
+            settings = prefs.loadSettings(),
+            videoConfig = prefs.loadVideoConfig()
+        )
+    )
+    val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
+
+    private var toastJob: Job? = null
+    private var timerJob: Job? = null
+    private var focusRingJob: Job? = null
+    private var recordingTickJob: Job? = null
+    private var recordingStartMs: Long = 0L
+
+    private val levelMonitor = SensorLevelMonitor(application) { roll, pitch, aligned ->
+        _uiState.update {
+            it.copy(
+                telemetry = it.telemetry.copy(
+                    levelRollDeg = roll,
+                    levelPitchDeg = pitch,
+                    isLevelAligned = aligned
+                )
+            )
+        }
+    }
+
+    val camera2Engine = ProCamera2Engine(
+        context = application,
+        onTelemetry = { t ->
+            _uiState.update {
+                it.copy(
+                    telemetry = t.copy(
+                        levelRollDeg = it.telemetry.levelRollDeg,
+                        levelPitchDeg = it.telemetry.levelPitchDeg,
+                        isLevelAligned = it.telemetry.isLevelAligned
+                    )
+                )
+            }
+        },
+        onOverlayBitmap = { bmp ->
+            _uiState.update { it.copy(overlayBitmap = bmp) }
+        },
+        onStatusMessage = { msg -> showToast(msg) },
+        onProcessingState = { busy, msg ->
+            _uiState.update { it.copy(isProcessing = busy, processingMessage = msg) }
+        },
+        onMediaSaved = { uri, _ -> onSavedMedia(uri) },
+        onVideoRecordingChanged = { recording, paused, startMs, isHdr10 ->
+            handleVideoState(recording, paused, startMs, isHdr10)
+        },
+        onAudioAmplitude = { amp ->
+            _uiState.update { it.copy(audioAmplitude = amp) }
+        }
+    )
+
+    val extensionEngine = CameraXExtensionEngine(
+        context = application,
+        onStatusMessage = { msg -> showToast(msg) },
+        onMediaSaved = { uri, _ -> onSavedMedia(uri) }
+    )
+
+    fun startSensors() {
+        levelMonitor.start()
+    }
+
+    fun stopSensors() {
+        levelMonitor.stop()
+    }
+
+    fun onPermissionsUpdated(cameraGranted: Boolean, audioGranted: Boolean) {
+        _uiState.update {
+            it.copy(hasCameraPermission = cameraGranted, hasAudioPermission = audioGranted)
+        }
+        if (cameraGranted && !_uiState.value.isInitialized) {
+            initializeCapabilities()
+        }
+    }
+
+    fun initializeCapabilities() {
+        viewModelScope.launch {
+            val diag = CameraCapabilitiesProbe.probeAll(getApplication())
+            val primaryBack = diag.lenses.firstOrNull { it.role == LensRole.MAIN }
+                ?: diag.lenses.firstOrNull { it.isBackFacing }
+                ?: diag.lenses.firstOrNull()
+
+            _uiState.update { state ->
+                val defaultIso = primaryBack?.isoRange?.let { r ->
+                    100.coerceIn(r.lower, r.upper)
+                } ?: 100
+                state.copy(
+                    isInitialized = true,
+                    diagnostics = diag,
+                    lenses = diag.lenses,
+                    activeLens = primaryBack,
+                    pro = state.pro.copy(isoValue = defaultIso)
+                )
+            }
+            refreshGallery()
+        }
+    }
+
+    fun shouldUseVendorExtension(mode: CameraMode, lens: LensProfile?, settings: CameraSettings): Boolean {
+        if (lens == null) return false
+        if (lens.isZoomCropVirtual || lens.role == LensRole.MACRO || lens.role == LensRole.AUX) return false
+        return when (mode) {
+            CameraMode.PORTRAIT -> lens.availableExtensions.contains(VendorExtensionType.BOKEH) ||
+                lens.availableExtensions.contains(VendorExtensionType.FACE_RETOUCH)
+            CameraMode.HDR -> settings.preferVendorExtensions && lens.availableExtensions.contains(VendorExtensionType.HDR) &&
+                settings.captureFormat == CaptureFormat.JPG
+            CameraMode.NIGHT -> settings.preferVendorExtensions && lens.availableExtensions.contains(VendorExtensionType.NIGHT) &&
+                settings.captureFormat == CaptureFormat.JPG
+            else -> false
+        }
+    }
+
+    fun currentVendorExtensionType(): VendorExtensionType {
+        val state = _uiState.value
+        val lens = state.activeLens ?: return VendorExtensionType.NONE
+        return when (state.mode) {
+            CameraMode.PORTRAIT -> if (lens.availableExtensions.contains(VendorExtensionType.BOKEH)) {
+                VendorExtensionType.BOKEH
+            } else VendorExtensionType.FACE_RETOUCH
+            CameraMode.HDR -> VendorExtensionType.HDR
+            CameraMode.NIGHT -> VendorExtensionType.NIGHT
+            else -> VendorExtensionType.NONE
+        }
+    }
+
+    fun selectLens(lens: LensProfile) {
+        if (_uiState.value.isRecording) return
+        val newZoom = lens.virtualZoomRatio.coerceIn(1f, lens.maxDigitalZoom)
+        _uiState.update { state ->
+            val clampedIso = state.pro.isoValue.coerceIn(lens.isoRange.lower, lens.isoRange.upper)
+            val clampedExp = state.pro.shutterNs.coerceIn(lens.exposureTimeRangeNs.lower, lens.exposureTimeRangeNs.upper)
+            val clampedEv = state.pro.evStep.coerceIn(lens.aeCompRange.lower, lens.aeCompRange.upper)
+            val useExt = shouldUseVendorExtension(state.mode, lens, state.settings)
+            state.copy(
+                activeLens = lens,
+                zoomRatio = newZoom,
+                useVendorExtensionActive = useExt,
+                pro = state.pro.copy(
+                    isoValue = clampedIso,
+                    shutterNs = clampedExp,
+                    evStep = clampedEv,
+                    focusDistance = if (lens.supportsAutofocus) {
+                        state.pro.focusDistance.coerceIn(0f, lens.minFocusDistance)
+                    } else 0f
+                )
+            )
+        }
+        if (lens.role == LensRole.ULTRAWIDE && !_uiState.value.activeLens?.supportsRaw.let { it == true }) {
+            if (_uiState.value.settings.captureFormat == CaptureFormat.RAW ||
+                _uiState.value.settings.captureFormat == CaptureFormat.RAW_PLUS_JPG
+            ) {
+                showToast("0.6x Ultra Wide: JPG only (RAW locked by Samsung)")
+            }
+        }
+        if (!lens.isBackFacing && (
+                _uiState.value.settings.captureFormat == CaptureFormat.RAW ||
+                    _uiState.value.settings.captureFormat == CaptureFormat.RAW_PLUS_JPG
+                )
+        ) {
+            showToast("Front camera: JPG only (RAW locked by Samsung)")
+        }
+        pushEngineState()
+    }
+
+    fun flipFrontBack() {
+        val state = _uiState.value
+        if (state.isRecording) return
+        val current = state.activeLens ?: return
+        val target = if (current.isBackFacing) {
+            state.lenses.firstOrNull { it.role == LensRole.FRONT }
+                ?: state.lenses.firstOrNull { !it.isBackFacing }
+        } else {
+            state.lenses.firstOrNull { it.role == LensRole.MAIN }
+                ?: state.lenses.firstOrNull { it.isBackFacing }
+        }
+        target?.let { selectLens(it) }
+    }
+
+    fun selectMode(mode: CameraMode) {
+        if (_uiState.value.isRecording) return
+        _uiState.update { state ->
+            var targetLens = state.activeLens
+            if (mode == CameraMode.MACRO) {
+                targetLens = state.lenses.firstOrNull { it.role == LensRole.MACRO } ?: targetLens
+                if (targetLens?.role != LensRole.MACRO) {
+                    showToast("No dedicated Macro ID exposed — focusing close on 1x")
+                }
+            }
+            val useExt = shouldUseVendorExtension(mode, targetLens, state.settings)
+            state.copy(
+                mode = mode,
+                activeLens = targetLens,
+                useVendorExtensionActive = useExt,
+                zoomRatio = targetLens?.virtualZoomRatio ?: 1f
+            )
+        }
+        pushEngineState()
+    }
+
+    fun updateSettings(transform: (CameraSettings) -> CameraSettings) {
+        _uiState.update { state ->
+            val updated = transform(state.settings)
+            prefs.saveSettings(updated)
+            val useExt = shouldUseVendorExtension(state.mode, state.activeLens, updated)
+            state.copy(settings = updated, useVendorExtensionActive = useExt)
+        }
+        pushEngineState()
+    }
+
+    fun updatePro(transform: (ProManualState) -> ProManualState) {
+        _uiState.update { state ->
+            state.copy(pro = transform(state.pro))
+        }
+        pushEngineState()
+    }
+
+    fun updateVideoConfig(transform: (VideoConfig) -> VideoConfig) {
+        _uiState.update { state ->
+            val updated = transform(state.videoConfig)
+            prefs.saveVideoConfig(updated)
+            state.copy(videoConfig = updated)
+        }
+        pushEngineState()
+    }
+
+    fun setZoom(ratio: Float) {
+        val lens = _uiState.value.activeLens ?: return
+        val clamped = ratio.coerceIn(1f, lens.maxDigitalZoom)
+        _uiState.update { it.copy(zoomRatio = clamped) }
+        if (_uiState.value.useVendorExtensionActive) {
+            extensionEngine.setZoomRatio(clamped)
+        } else {
+            camera2Engine.setZoom(clamped)
+        }
+    }
+
+    fun setActiveProDial(tab: ProDialTab) {
+        _uiState.update { it.copy(activeProDial = tab) }
+    }
+
+    fun onTapToFocus(normX: Float, normY: Float) {
+        _uiState.update { it.copy(focusRingPos = normX to normY) }
+        camera2Engine.triggerTapToFocus(normX, normY)
+        focusRingJob?.cancel()
+        focusRingJob = viewModelScope.launch {
+            delay(1800L)
+            _uiState.update { it.copy(focusRingPos = null) }
+        }
+    }
+
+    fun cycleFlash() {
+        updateSettings { s ->
+            val next = when (s.flashMode) {
+                FlashMode.OFF -> FlashMode.AUTO
+                FlashMode.AUTO -> FlashMode.ON
+                FlashMode.ON -> FlashMode.TORCH
+                FlashMode.TORCH -> FlashMode.OFF
+            }
+            s.copy(flashMode = next)
+        }
+        if (_uiState.value.useVendorExtensionActive) {
+            extensionEngine.setTorch(_uiState.value.settings.flashMode == FlashMode.TORCH)
+        }
+    }
+
+    fun cycleTimer() {
+        updateSettings { s ->
+            val next = when (s.timerSeconds) {
+                0 -> 3
+                3 -> 10
+                else -> 0
+            }
+            s.copy(timerSeconds = next)
+        }
+    }
+
+    fun cycleAspectRatio() {
+        updateSettings { s ->
+            val vals = AspectRatioOption.entries
+            val next = vals[(vals.indexOf(s.aspectRatio) + 1) % vals.size]
+            s.copy(aspectRatio = next)
+        }
+    }
+
+    fun cycleFormat() {
+        updateSettings { s ->
+            val lens = _uiState.value.activeLens
+            val options = mutableListOf(CaptureFormat.JPG)
+            if (lens?.supportsHeic == true) options.add(CaptureFormat.HEIC)
+            if (lens?.supportsRaw == true) {
+                options.add(CaptureFormat.RAW)
+                options.add(CaptureFormat.RAW_PLUS_JPG)
+            }
+            val idx = options.indexOf(s.captureFormat).let { if (it < 0) 0 else it }
+            val next = options[(idx + 1) % options.size]
+            s.copy(captureFormat = next)
+        }
+        showToast("Format: ${_uiState.value.settings.captureFormat.label}")
+    }
+
+    fun onShutterPressed() {
+        val state = _uiState.value
+        if (state.isProcessing) return
+
+        if (state.mode == CameraMode.VIDEO) {
+            if (state.isRecording) {
+                camera2Engine.stopVideoRecording()
+            } else {
+                camera2Engine.startVideoRecording()
+            }
+            return
+        }
+
+        if (timerJob?.isActive == true) {
+            timerJob?.cancel()
+            _uiState.update { it.copy(timerCountdown = 0) }
+            return
+        }
+
+        val delaySec = state.settings.timerSeconds
+        if (delaySec > 0) {
+            timerJob = viewModelScope.launch {
+                for (i in delaySec downTo 1) {
+                    _uiState.update { it.copy(timerCountdown = i) }
+                    delay(1000L)
+                }
+                _uiState.update { it.copy(timerCountdown = 0) }
+                executePhotoCapture()
+            }
+        } else {
+            executePhotoCapture()
+        }
+    }
+
+    private fun executePhotoCapture() {
+        _uiState.update { it.copy(shutterFlashTick = it.shutterFlashTick + 1) }
+        val state = _uiState.value
+        if (state.useVendorExtensionActive) {
+            extensionEngine.capturePhoto(state.mode.name)
+        } else {
+            camera2Engine.capturePhoto()
+        }
+    }
+
+    fun onSnapshotWhileRecording() {
+        if (_uiState.value.isRecording) {
+            _uiState.update { it.copy(shutterFlashTick = it.shutterFlashTick + 1) }
+            camera2Engine.capturePhoto()
+        }
+    }
+
+    fun togglePauseVideo() {
+        camera2Engine.togglePauseVideo()
+    }
+
+    fun updateDeviceOrientation(deg: Int) {
+        camera2Engine.updateDeviceOrientation(deg)
+    }
+
+    fun updateLocation(location: Location?) {
+        camera2Engine.updateLocation(location)
+    }
+
+    fun setShowSettings(show: Boolean) {
+        _uiState.update { it.copy(showSettingsSheet = show) }
+    }
+
+    fun setShowDiagnostics(show: Boolean) {
+        _uiState.update { it.copy(showDiagnosticsSheet = show) }
+    }
+
+    fun setShowGallery(show: Boolean) {
+        _uiState.update { it.copy(showGallerySheet = show) }
+        if (show) refreshGallery()
+    }
+
+    fun refreshGallery() {
+        viewModelScope.launch {
+            val items = MediaRepository.loadGalleryItems(getApplication())
+            _uiState.update {
+                it.copy(
+                    galleryItems = items,
+                    latestThumbUri = items.firstOrNull()?.uriString
+                )
+            }
+        }
+    }
+
+    fun loadExifFor(item: MediaItem) {
+        viewModelScope.launch {
+            val exif = MediaRepository.readExif(getApplication(), item.uriString)
+            _uiState.update { it.copy(selectedExif = exif) }
+        }
+    }
+
+    fun deleteMedia(item: MediaItem) {
+        viewModelScope.launch {
+            MediaRepository.deleteUri(getApplication(), item.uriString)
+            refreshGallery()
+            showToast("Deleted ${item.displayName}")
+        }
+    }
+
+    private fun handleVideoState(recording: Boolean, paused: Boolean, startMs: Long, isHdr10: Boolean) {
+        recordingStartMs = startMs
+        _uiState.update {
+            it.copy(
+                isRecording = recording,
+                isRecordingPaused = paused,
+                isActiveVideoHdr10 = isHdr10,
+                recordingElapsedMs = if (recording) System.currentTimeMillis() - startMs else 0L
+            )
+        }
+        recordingTickJob?.cancel()
+        if (recording && !paused) {
+            recordingTickJob = viewModelScope.launch {
+                while (true) {
+                    delay(250L)
+                    _uiState.update {
+                        if (it.isRecording && !it.isRecordingPaused) {
+                            it.copy(recordingElapsedMs = System.currentTimeMillis() - recordingStartMs)
+                        } else it
+                    }
+                }
+            }
+        }
+    }
+
+    private fun onSavedMedia(uri: Uri) {
+        _uiState.update { it.copy(latestThumbUri = uri.toString()) }
+        refreshGallery()
+    }
+
+    private fun pushEngineState() {
+        val state = _uiState.value
+        val lens = state.activeLens ?: return
+        if (!state.useVendorExtensionActive) {
+            camera2Engine.configureAndOpen(
+                lens = lens,
+                mode = state.mode,
+                settings = state.settings,
+                pro = state.pro,
+                videoConfig = state.videoConfig
+            )
+            camera2Engine.updateLiveControls(
+                settings = state.settings,
+                pro = state.pro,
+                videoConfig = state.videoConfig,
+                zoomRatio = state.zoomRatio
+            )
+        }
+    }
+
+    fun showToast(message: String) {
+        toastJob?.cancel()
+        _uiState.update { it.copy(statusToast = message) }
+        toastJob = viewModelScope.launch {
+            delay(2400L)
+            _uiState.update { it.copy(statusToast = null) }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        levelMonitor.stop()
+        camera2Engine.stopThreads()
+        extensionEngine.unbind()
+    }
+
+    fun activeCameraXFacing(): Int {
+        return if (_uiState.value.activeLens?.isBackFacing == false) {
+            CameraSelector.LENS_FACING_FRONT
+        } else {
+            CameraSelector.LENS_FACING_BACK
+        }
+    }
+}
