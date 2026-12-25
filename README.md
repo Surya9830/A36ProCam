@@ -1,1 +1,1 @@
-Prebuilt APK for A36 ProCam v1.0.0 (Samsung Galaxy A36 5G).
+Prebuilt APKs for A36 ProCam (Samsung Galaxy A36 5G).
